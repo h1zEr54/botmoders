@@ -1,4 +1,3 @@
-
 import os
 import json
 import sqlite3
@@ -17,7 +16,6 @@ from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 TOKEN = os.getenv("VK_GROUP_TOKEN")
 GROUP_ID = os.getenv("VK_GROUP_ID")
 OWNER_ID = os.getenv("OWNER_ID")
-
 DB_PATH = os.getenv("DB_PATH", "data.sqlite3")
 
 if not TOKEN or not GROUP_ID or not OWNER_ID:
@@ -29,8 +27,8 @@ if not TOKEN or not GROUP_ID or not OWNER_ID:
 try:
     GROUP_ID = int(GROUP_ID)
     OWNER_ID = int(OWNER_ID)
-except ValueError:
-    raise RuntimeError("GROUP_ID and OWNER_ID must be numbers")
+except ValueError as exc:
+    raise RuntimeError("VK_GROUP_ID and OWNER_ID must be numbers") from exc
 
 
 # ==================================================
@@ -41,7 +39,6 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
-
 logger = logging.getLogger("VKAdminBot")
 
 
@@ -72,9 +69,29 @@ def init_database():
                 vk_id INTEGER PRIMARY KEY,
                 role TEXT NOT NULL,
                 added_by INTEGER,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                warnings INTEGER NOT NULL DEFAULT 0,
+                reprimands INTEGER NOT NULL DEFAULT 0
             )
         """)
+
+        # Migration for databases created by older versions of the bot.
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(users)").fetchall()
+        }
+
+        if "warnings" not in columns:
+            db.execute("""
+                ALTER TABLE users
+                ADD COLUMN warnings INTEGER NOT NULL DEFAULT 0
+            """)
+
+        if "reprimands" not in columns:
+            db.execute("""
+                ALTER TABLE users
+                ADD COLUMN reprimands INTEGER NOT NULL DEFAULT 0
+            """)
 
         # Only the configured OWNER_ID can be the owner.
         db.execute("""
@@ -92,14 +109,12 @@ def init_database():
 
 
 def get_user(vk_id):
-    if vk_id == OWNER_ID:
-        return {"vk_id": OWNER_ID, "role": "owner"}
-
     with database() as db:
-        user = db.execute(
-            "SELECT vk_id, role FROM users WHERE vk_id = ?",
-            (vk_id,)
-        ).fetchone()
+        user = db.execute("""
+            SELECT vk_id, role, warnings, reprimands
+            FROM users
+            WHERE vk_id = ?
+        """, (vk_id,)).fetchone()
 
         return dict(user) if user else None
 
@@ -120,23 +135,6 @@ def add_user(vk_id, role, added_by):
     return True
 
 
-def change_role(vk_id, role):
-    if role not in ("senior", "junior", "member"):
-        return False
-
-    if vk_id == OWNER_ID:
-        return False
-
-    with database() as db:
-        cursor = db.execute("""
-            UPDATE users
-            SET role = ?
-            WHERE vk_id = ?
-        """, (role, vk_id))
-
-        return cursor.rowcount > 0
-
-
 def remove_user(vk_id):
     if vk_id == OWNER_ID:
         return False
@@ -146,7 +144,6 @@ def remove_user(vk_id):
             DELETE FROM users
             WHERE vk_id = ?
         """, (vk_id,))
-
         return cursor.rowcount > 0
 
 
@@ -208,17 +205,23 @@ def main_menu(role):
         add_button(kb, "🛡 Младшая администрация", "juniors")
 
         kb.add_line()
-
         add_button(kb, "👥 Все участники", "users")
 
         kb.add_line()
-
         add_button(
             kb, "➕ Добавить участника",
             "add_member", VkKeyboardColor.POSITIVE
         )
+        add_button(
+            kb, "➕ Назначить младшего",
+            "add_junior", VkKeyboardColor.POSITIVE
+        )
 
+        kb.add_line()
         add_button(kb, "⚙️ Управление", "manage")
+
+        kb.add_line()
+        add_button(kb, "📊 Моя статистика", "my_stats")
 
         return kb.get_keyboard()
 
@@ -227,20 +230,23 @@ def main_menu(role):
         add_button(kb, "👥 Все участники", "users")
 
         kb.add_line()
-
         add_button(
             kb, "➕ Добавить участника",
             "add_member", VkKeyboardColor.POSITIVE
         )
-
-        add_button(kb, "➕ Назначить младшего", "add_junior")
+        add_button(
+            kb, "➕ Назначить младшего",
+            "add_junior", VkKeyboardColor.POSITIVE
+        )
 
         kb.add_line()
-
         add_button(
             kb, "➖ Удалить участника",
             "remove", VkKeyboardColor.NEGATIVE
         )
+
+        kb.add_line()
+        add_button(kb, "📊 Моя статистика", "my_stats")
 
         return kb.get_keyboard()
 
@@ -248,10 +254,14 @@ def main_menu(role):
         add_button(kb, "👥 Все участники", "users")
         add_button(kb, "🛡 Младшая администрация", "juniors")
 
+        kb.add_line()
+        add_button(kb, "📊 Моя статистика", "my_stats")
+
         return kb.get_keyboard()
 
     if role == "member":
         add_button(kb, "ℹ️ Мой статус", "my_status")
+        add_button(kb, "📊 Моя статистика", "my_stats")
         return kb.get_keyboard()
 
     return None
@@ -266,14 +276,12 @@ def management_menu():
     )
 
     kb.add_line()
-
     add_button(
         kb, "➖ Снять администратора",
         "remove", VkKeyboardColor.NEGATIVE
     )
 
     kb.add_line()
-
     add_button(kb, "⬅️ Назад", "menu")
 
     return kb.get_keyboard()
@@ -324,9 +332,6 @@ def get_action(message):
 def show_list(vk, peer_id, role=None):
     users = get_users(role)
 
-    if role == "owner":
-        users = [{"vk_id": OWNER_ID, "role": "owner"}]
-
     if not users:
         send(vk, peer_id, "Список пока пуст.", back_menu())
         return
@@ -334,8 +339,7 @@ def show_list(vk, peer_id, role=None):
     lines = []
 
     for user in users:
-        name = ROLE_NAMES.get(user["role"], "Участник")
-
+        name = ROLE_NAMES.get(user["role"], "👤 Участник")
         lines.append(
             f"{name}\n"
             f"VK ID: {user['vk_id']}"
@@ -343,7 +347,6 @@ def show_list(vk, peer_id, role=None):
 
     result = "\n\n".join(lines)
 
-    # VK message length protection
     if len(result) > 3500:
         result = result[:3500] + "\n\nСписок сокращён."
 
@@ -359,13 +362,7 @@ pending = {}
 
 def start_input(vk, peer_id, user_id, task, message):
     pending[user_id] = task
-
-    send(
-        vk,
-        peer_id,
-        message,
-        back_menu()
-    )
+    send(vk, peer_id, message, back_menu())
 
 
 # ==================================================
@@ -373,41 +370,35 @@ def start_input(vk, peer_id, user_id, task, message):
 # ==================================================
 
 def handle_message(vk, message):
-
     user_id = int(message.get("from_id", 0))
     peer_id = int(message.get("peer_id", 0))
 
-    # Only private messages from users.
+    # Only private messages from real users.
     if user_id <= 0 or peer_id != user_id:
         return
 
     text = (message.get("text") or "").strip()
     action = get_action(message)
 
-    # Check permissions.
+    # Only registered people can use the bot.
     user = get_user(user_id)
-
-    # Outsiders receive absolutely no response.
     if not user:
         return
 
     role = user["role"]
 
-    # Return to menu.
-    if action == "menu" or text.lower() in (
-        "/start", "старт", "меню"
-    ):
+    # Main menu.
+    if action == "menu" or text.lower() in ("/start", "старт", "меню"):
         pending.pop(user_id, None)
-
         send(
             vk,
             peer_id,
-            "Главное меню администрации:",
+            "Главное меню:",
             main_menu(role)
         )
         return
 
-    # Cancel an input operation.
+    # Cancel current operation.
     if action == "cancel":
         pending.pop(user_id, None)
         send(vk, peer_id, "Действие отменено.", main_menu(role))
@@ -418,7 +409,6 @@ def handle_message(vk, message):
     # ==================================================
 
     if user_id in pending:
-
         task = pending[user_id]
 
         if not text.isdigit():
@@ -440,7 +430,6 @@ def handle_message(vk, message):
 
         # Remove user.
         if task == "remove":
-
             if role not in ("owner", "senior"):
                 pending.pop(user_id, None)
                 return
@@ -455,7 +444,7 @@ def handle_message(vk, message):
                 send(vk, peer_id, "Нельзя удалить владельца.", main_menu(role))
                 return
 
-            # Senior cannot remove other seniors.
+            # Senior cannot remove another senior.
             if role == "senior" and target["role"] == "senior":
                 pending.pop(user_id, None)
                 send(vk, peer_id, "Недостаточно прав.", main_menu(role))
@@ -463,7 +452,6 @@ def handle_message(vk, message):
 
             remove_user(target_id)
             pending.pop(user_id, None)
-
             send(
                 vk,
                 peer_id,
@@ -472,7 +460,7 @@ def handle_message(vk, message):
             )
             return
 
-        # Role creation.
+        # Create a new role.
         new_role = {
             "add_member": "member",
             "add_junior": "junior",
@@ -489,6 +477,7 @@ def handle_message(vk, message):
 
         if not allowed or not new_role:
             pending.pop(user_id, None)
+            send(vk, peer_id, "Недостаточно прав.", main_menu(role))
             return
 
         if target:
@@ -505,15 +494,18 @@ def handle_message(vk, message):
             add_user(target_id, new_role, user_id)
         except sqlite3.IntegrityError:
             pending.pop(user_id, None)
-            send(vk, peer_id, "Не удалось добавить пользователя.", main_menu(role))
+            send(
+                vk, peer_id,
+                "Не удалось добавить пользователя.",
+                main_menu(role)
+            )
             return
 
         pending.pop(user_id, None)
-
         send(
             vk,
             peer_id,
-            f"Пользователь добавлен!\n"
+            "Пользователь добавлен!\n"
             f"VK ID: {target_id}\n"
             f"Роль: {ROLE_NAMES[new_role]}",
             main_menu(role)
@@ -528,20 +520,16 @@ def handle_message(vk, message):
         show_list(vk, peer_id, "senior")
         return
 
-    if action == "juniors" and role in (
-        "owner", "senior", "junior"
-    ):
+    if action == "juniors" and role in ("owner", "senior", "junior"):
         show_list(vk, peer_id, "junior")
         return
 
-    if action == "users" and role in (
-        "owner", "senior", "junior"
-    ):
+    if action == "users" and role in ("owner", "senior", "junior"):
         show_list(vk, peer_id)
         return
 
     # ==================================================
-    # MEMBER STATUS
+    # PERSONAL STATUS AND STATISTICS
     # ==================================================
 
     if action == "my_status":
@@ -549,6 +537,21 @@ def handle_message(vk, message):
             vk,
             peer_id,
             f"Твоя роль: {ROLE_NAMES[role]}",
+            main_menu(role)
+        )
+        return
+
+    if action == "my_stats":
+        # Read fresh values from the database.
+        stats = get_user(user_id)
+
+        send(
+            vk,
+            peer_id,
+            "📊 ТВОЯ СТАТИСТИКА\n\n"
+            f"👤 Статус: {ROLE_NAMES[role]}\n"
+            f"⚠️ Предупреждения: {stats['warnings']}\n"
+            f"🔴 Выговоры: {stats['reprimands']}",
             main_menu(role)
         )
         return
@@ -612,7 +615,6 @@ def handle_message(vk, message):
 # ==================================================
 
 def main():
-
     init_database()
 
     session = vk_api.VkApi(token=TOKEN)
@@ -623,7 +625,6 @@ def main():
     logger.info("VK AdminBot started")
 
     for event in longpoll.listen():
-
         if event.type != VkBotEventType.MESSAGE_NEW:
             continue
 
