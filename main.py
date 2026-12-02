@@ -67,6 +67,10 @@ def init_database():
                 added_by INTEGER,
                 warnings INTEGER NOT NULL DEFAULT 0,
                 reprimands INTEGER NOT NULL DEFAULT 0,
+                inactives INTEGER NOT NULL DEFAULT 0,
+                mod_rank TEXT DEFAULT 'Нет',
+                last_promotion TIMESTAMP,
+                appointed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 last_roulette TIMESTAMP,
                 immunities TEXT DEFAULT '{}',
                 won_prizes TEXT DEFAULT '[]',
@@ -83,6 +87,10 @@ def init_database():
             "nickname": "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
             "warnings": "ALTER TABLE users ADD COLUMN warnings INTEGER NOT NULL DEFAULT 0",
             "reprimands": "ALTER TABLE users ADD COLUMN reprimands INTEGER NOT NULL DEFAULT 0",
+            "inactives": "ALTER TABLE users ADD COLUMN inactives INTEGER NOT NULL DEFAULT 0",
+            "mod_rank": "ALTER TABLE users ADD COLUMN mod_rank TEXT DEFAULT 'Нет'",
+            "last_promotion": "ALTER TABLE users ADD COLUMN last_promotion TIMESTAMP",
+            "appointed_at": "ALTER TABLE users ADD COLUMN appointed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
             "added_by": "ALTER TABLE users ADD COLUMN added_by INTEGER",
             "last_roulette": "ALTER TABLE users ADD COLUMN last_roulette TIMESTAMP",
             "immunities": "ALTER TABLE users ADD COLUMN immunities TEXT DEFAULT '{}'",
@@ -92,6 +100,13 @@ def init_database():
         for column, sql in migrations.items():
             if column not in columns:
                 db.execute(sql)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
 
         db.execute("""
             UPDATE users
@@ -106,10 +121,24 @@ def init_database():
         """, (OWNER_ID, OWNER_ID))
 
 
+def get_meta(key):
+    with database() as db:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+
+def set_meta(key, value):
+    with database() as db:
+        db.execute("""
+            INSERT INTO meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (key, value))
+
+
 def get_user(vk_id):
     with database() as db:
         row = db.execute("""
-            SELECT vk_id, role, nickname, warnings, reprimands, last_roulette, immunities, won_prizes
+            SELECT vk_id, role, nickname, warnings, reprimands, inactives, mod_rank, last_promotion, appointed_at, last_roulette, immunities, won_prizes, created_at
             FROM users
             WHERE vk_id = ?
         """, (vk_id,)).fetchone()
@@ -125,8 +154,8 @@ def add_user(vk_id, role, nickname, added_by):
     with database() as db:
         db.execute("""
             INSERT INTO users
-                (vk_id, role, nickname, added_by, warnings, reprimands)
-            VALUES (?, ?, ?, ?, 0, 0)
+                (vk_id, role, nickname, added_by, warnings, reprimands, inactives, appointed_at)
+            VALUES (?, ?, ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)
         """, (vk_id, role, nickname.strip(), added_by))
     return True
 
@@ -165,12 +194,12 @@ def get_users(role=None):
 
 
 def change_stat(vk_id, column, delta):
-    if column not in ("warnings", "reprimands"):
+    if column not in ("warnings", "reprimands", "inactives"):
         return None
 
     with database() as db:
         row = db.execute(
-            "SELECT role, warnings, reprimands FROM users WHERE vk_id = ?",
+            "SELECT role, warnings, reprimands, inactives FROM users WHERE vk_id = ?",
             (vk_id,)
         ).fetchone()
 
@@ -191,6 +220,28 @@ def change_stat(vk_id, column, delta):
 
 
 # ============================================================
+# MONTHLY RESET
+# ============================================================
+
+def check_monthly_reset():
+    now = datetime.now()
+    current_key = f"{now.year}-{now.month:02d}"
+    saved_key = get_meta("last_inactive_reset")
+
+    if saved_key == current_key:
+        return
+
+    with database() as db:
+        db.execute("UPDATE users SET inactives = 0")
+        db.execute("""
+            INSERT INTO meta (key, value) VALUES ('last_inactive_reset', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (current_key,))
+
+    logger.info("Monthly reset of inactives completed for %s", current_key)
+
+
+# ============================================================
 # ROLES / TEXT
 # ============================================================
 
@@ -204,12 +255,31 @@ ROLE_NAMES = {
 STAT_NAMES = {
     "warnings": "предупреждений",
     "reprimands": "выговоров",
+    "inactives": "неактивов",
 }
 
+MOD_RANKS = [
+    "Младший модератор",
+    "Модератор",
+    "Старший модератор",
+    "Куратор модерации",
+    "Зам.главного модератора",
+    "Главный модератор",
+]
 
 def display_name(user):
     nickname = (user.get("nickname") or "").strip()
     return nickname if nickname else f"VK ID {user['vk_id']}"
+
+
+def format_date(date_str):
+    if not date_str:
+        return "Не было"
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+        return dt.strftime("%d.%m.%Y")
+    except (ValueError, TypeError):
+        return date_str
 
 
 # ============================================================
@@ -252,16 +322,12 @@ def spin_roulette(vk_id):
     if not can_spin:
         return None
 
-    # Получаем список уже выигранных призов
     won_prizes = set(json.loads(user.get("won_prizes") or "[]"))
-
-    # Фильтруем призы, которые ещё не выиграны
     available_prizes = [p for p in ROULETTE_PRIZES if p["id"] not in won_prizes]
 
     if not available_prizes:
-        return "all_won"  # Все призы уже выиграны
+        return "all_won"
 
-    # Выбираем случайный приз из доступных (с учетом веса)
     total_weight = sum(p["weight"] for p in available_prizes)
     r = random.randint(1, total_weight)
     current = 0
@@ -275,7 +341,6 @@ def spin_roulette(vk_id):
     if not prize:
         return None
 
-    # Обновляем базу данных
     with database() as db:
         if prize["id"] in ("immunity_warning", "immunity_reprimand"):
             immunities = json.loads(user.get("immunities") or "{}")
@@ -326,6 +391,46 @@ def format_time_left(seconds):
 
 
 # ============================================================
+# DAYS ON POST
+# ============================================================
+
+def days_on_post(user):
+    if not user.get("appointed_at"):
+        return 0
+    try:
+        appointed = datetime.strptime(user["appointed_at"], "%Y-%m-%d %H:%M:%S")
+        return (datetime.now() - appointed).days
+    except (ValueError, TypeError):
+        return 0
+
+
+# ============================================================
+# ROULETTE ADMIN ACTION
+# ============================================================
+
+def grant_roulette(vk_id):
+    with database() as db:
+        db.execute(
+            "UPDATE users SET last_roulette = NULL WHERE vk_id = ?",
+            (vk_id,)
+        )
+        return db.total_changes > 0
+
+
+# ============================================================
+# PROMOTION LOGIC
+# ============================================================
+
+def promote_user(vk_id, new_rank):
+    with database() as db:
+        db.execute(
+            "UPDATE users SET mod_rank = ?, last_promotion = ? WHERE vk_id = ?",
+            (new_rank, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), vk_id)
+        )
+        return db.total_changes > 0
+
+
+# ============================================================
 # KEYBOARDS
 # ============================================================
 
@@ -361,7 +466,17 @@ def admin_panel_keyboard(role):
     add_button(kb, "➖ Снять выговор", "remove_reprimand")
 
     kb.add_line()
+    add_button(kb, "😴 Выдать неактив", "give_inactive")
+    add_button(kb, "➖ Снять неактив", "remove_inactive")
+
+    kb.add_line()
+    add_button(kb, "📈 Повышение", "promote_user", VkKeyboardColor.POSITIVE)
+    
+    kb.add_line()
     add_button(kb, "👥 Список участников", "members")
+
+    if role in ("owner", "senior", "junior"):
+        add_button(kb, "🎰 Выдать рулетку", "grant_roulette", VkKeyboardColor.POSITIVE)
 
     if role == "junior":
         kb.add_line()
@@ -438,8 +553,6 @@ pending = {}
 
 
 def finish_pending(vk, peer_id, user_id, role, state, value):
-    """Process the next text message in a multi-step admin action."""
-
     if state["step"] == "target_id":
         if not value.isdigit():
             send(vk, peer_id, "Введи числовой VK ID.", back_keyboard())
@@ -471,13 +584,19 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
             return
 
-        if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand"):
+        if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand", "give_inactive", "remove_inactive"):
             if target["role"] != "member":
                 pending.pop(user_id, None)
-                send(vk, peer_id, "Предупреждения и выговоры можно менять только участникам.", main_menu(role))
+                send(vk, peer_id, "Предупреждения, выговоры и неактивы можно менять только участникам.", main_menu(role))
                 return
 
-            column = "warnings" if "warning" in task else "reprimands"
+            if "warning" in task:
+                column = "warnings"
+            elif "reprimand" in task:
+                column = "reprimands"
+            else:
+                column = "inactives"
+
             delta = -1 if task.startswith("remove_") else 1
             result = change_stat(target_id, column, delta)
             pending.pop(user_id, None)
@@ -493,6 +612,33 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                     f"{STAT_NAMES[column].capitalize()}: {result}"
                 )
             send(vk, peer_id, answer, main_menu(role))
+            return
+
+        if task == "grant_roulette":
+            if grant_roulette(target_id):
+                pending.pop(user_id, None)
+                send(
+                    vk, peer_id,
+                    f"✅ Рулетка выдана!\n\n"
+                    f"👤 Участник: {display_name(target)}\n"
+                    f"🎰 Теперь он может крутить рулетку прямо сейчас.",
+                    main_menu(role)
+                )
+            else:
+                pending.pop(user_id, None)
+                send(vk, peer_id, "Ошибка при выдаче рулетки. Попробуй позже.", main_menu(role))
+            return
+
+        if task == "promote_user":
+            if target["role"] != "member":
+                pending.pop(user_id, None)
+                send(vk, peer_id, "Повышать можно только участников.", main_menu(role))
+                return
+
+            state["target_id"] = target_id
+            state["step"] = "promote_rank"
+            pending[user_id] = state
+            send(vk, peer_id, "Отправь название должности (например: Модератор):", back_keyboard())
             return
 
         if task == "remove_user":
@@ -542,6 +688,27 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             main_menu(role)
         )
 
+    elif state["step"] == "promote_rank":
+        rank = value.strip()
+        if rank not in MOD_RANKS:
+            send(vk, peer_id, f"Такой должности нет. Доступные: {', '.join(MOD_RANKS)}. Попробуй ещё раз.", back_keyboard())
+            return
+
+        target_id = state["target_id"]
+        if promote_user(target_id, rank):
+            pending.pop(user_id, None)
+            send(
+                vk, peer_id,
+                f"✅ Повышение выдано!\n\n"
+                f"👤 Участник: VK ID {target_id}\n"
+                f"📈 Новая должность: {rank}",
+                main_menu(role)
+            )
+        else:
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Ошибка при повышении. Попробуй позже.", main_menu(role))
+        return
+
 
 # ============================================================
 # MAIN MESSAGE HANDLER
@@ -556,6 +723,8 @@ def handle_message(vk, message):
 
     text = (message.get("text") or "").strip()
     action = parse_action(message)
+
+    check_monthly_reset()
 
     user = get_user(user_id)
 
@@ -602,14 +771,19 @@ def handle_message(vk, message):
         if immunities.get("immunity_reprimand", 0) > 0:
             immunity_text += f"\n🛡 Иммунитетов от выговора: {immunities['immunity_reprimand']}"
 
+        appointed_date = format_date(stats.get("appointed_at"))
+        promotion_date = format_date(stats.get("last_promotion"))
+
         send(
             vk,
             peer_id,
             f"📊 ТВОЯ СТАТИСТИКА\n\n"
-            f"Привет, {display_name(user)}!\n"
-            f"👤 Статус: {ROLE_NAMES[role]}\n"
-            f"⚠️ Предупреждения: {stats['warnings']}\n"
+            f"👤 Ник: {display_name(user)}\n"
+            f"📈 Должность: {stats.get('mod_rank') or 'Нет'}\n"
+            f"📅 Повышен: {promotion_date}\n"
+            f"📅 Назначен на пост: {appointed_date}\n"
             f"🔴 Выговоры: {stats['reprimands']}\n"
+            f"⚠️ Предупреждения: {stats['warnings']}\n"
             f"🎰 Рулетка: {roulette_status}"
             f"{immunity_text}",
             main_menu(role)
@@ -706,6 +880,8 @@ def handle_message(vk, message):
         "remove_warning",
         "give_reprimand",
         "remove_reprimand",
+        "give_inactive",
+        "remove_inactive",
     )
 
     if action in moderation_actions:
@@ -718,12 +894,38 @@ def handle_message(vk, message):
             "remove_warning": "Отправь VK ID участника, у которого нужно снять предупреждение:",
             "give_reprimand": "Отправь VK ID участника, которому нужно выдать выговор:",
             "remove_reprimand": "Отправь VK ID участника, у которого нужно снять выговор:",
+            "give_inactive": "Отправь VK ID участника, которому нужно выдать неактив:",
+            "remove_inactive": "Отправь VK ID участника, у которого нужно снять неактив:",
         }
 
         ask(
             vk, peer_id, user_id,
             {"task": action, "step": "target_id"},
             prompts[action]
+        )
+        return
+
+    if action == "promote_user":
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав.", main_menu(role))
+            return
+
+        ask(
+            vk, peer_id, user_id,
+            {"task": "promote_user", "step": "target_id"},
+            "Отправь VK ID участника, которого нужно повысить:"
+        )
+        return
+
+    if action == "grant_roulette":
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав.", main_menu(role))
+            return
+
+        ask(
+            vk, peer_id, user_id,
+            {"task": "grant_roulette", "step": "target_id"},
+            "Отправь VK ID участника, которому нужно выдать рулетку:"
         )
         return
 
@@ -749,6 +951,7 @@ def handle_message(vk, message):
 
 def main():
     init_database()
+    check_monthly_reset()
 
     session = vk_api.VkApi(token=TOKEN)
     vk = session.get_api()
