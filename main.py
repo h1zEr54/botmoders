@@ -2,6 +2,8 @@ import os
 import json
 import sqlite3
 import logging
+import random
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 
 import vk_api
@@ -65,11 +67,13 @@ def init_database():
                 added_by INTEGER,
                 warnings INTEGER NOT NULL DEFAULT 0,
                 reprimands INTEGER NOT NULL DEFAULT 0,
+                last_roulette TIMESTAMP,
+                immunities TEXT DEFAULT '{}',
+                won_prizes TEXT DEFAULT '[]',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        # Migrations for databases from earlier bot versions.
         columns = {
             row["name"]
             for row in db.execute("PRAGMA table_info(users)").fetchall()
@@ -80,13 +84,15 @@ def init_database():
             "warnings": "ALTER TABLE users ADD COLUMN warnings INTEGER NOT NULL DEFAULT 0",
             "reprimands": "ALTER TABLE users ADD COLUMN reprimands INTEGER NOT NULL DEFAULT 0",
             "added_by": "ALTER TABLE users ADD COLUMN added_by INTEGER",
+            "last_roulette": "ALTER TABLE users ADD COLUMN last_roulette TIMESTAMP",
+            "immunities": "ALTER TABLE users ADD COLUMN immunities TEXT DEFAULT '{}'",
+            "won_prizes": "ALTER TABLE users ADD COLUMN won_prizes TEXT DEFAULT '[]'",
         }
 
         for column, sql in migrations.items():
             if column not in columns:
                 db.execute(sql)
 
-        # The configured OWNER_ID is the only owner.
         db.execute("""
             UPDATE users
             SET role = 'senior'
@@ -103,7 +109,7 @@ def init_database():
 def get_user(vk_id):
     with database() as db:
         row = db.execute("""
-            SELECT vk_id, role, nickname, warnings, reprimands
+            SELECT vk_id, role, nickname, warnings, reprimands, last_roulette, immunities, won_prizes
             FROM users
             WHERE vk_id = ?
         """, (vk_id,)).fetchone()
@@ -171,7 +177,6 @@ def change_stat(vk_id, column, delta):
         if not row:
             return None
 
-        # Do not let moderation counters be applied to the owner or admins.
         if row["role"] != "member":
             return "not_member"
 
@@ -208,6 +213,119 @@ def display_name(user):
 
 
 # ============================================================
+# ROULETTE LOGIC
+# ============================================================
+
+ROULETTE_PRIZES = [
+    {"id": "immunity_warning", "text": "Иммунитет от предупреждения", "weight": 20},
+    {"id": "immunity_reprimand", "text": "Иммунитет от выговора", "weight": 10},
+    {"id": "remove_warning", "text": "Снятие предупреждения", "weight": 20},
+    {"id": "remove_reprimand", "text": "Снятие выговора", "weight": 10},
+    {"id": "day_off_3", "text": "Выходной на 3 дня", "weight": 15},
+    {"id": "day_off_1", "text": "Выходной на 1 день", "weight": 25},
+]
+
+ROULETTE_COOLDOWN_DAYS = 30
+
+
+def can_spin_roulette(user):
+    if not user.get("last_roulette"):
+        return True, 0
+
+    last_spin = datetime.strptime(user["last_roulette"], "%Y-%m-%d %H:%M:%S")
+    next_spin = last_spin + timedelta(days=ROULETTE_COOLDOWN_DAYS)
+    now = datetime.now()
+
+    if now >= next_spin:
+        return True, 0
+
+    delta = next_spin - now
+    return False, int(delta.total_seconds())
+
+
+def spin_roulette(vk_id):
+    user = get_user(vk_id)
+    if not user:
+        return None
+
+    can_spin, _ = can_spin_roulette(user)
+    if not can_spin:
+        return None
+
+    # Получаем список уже выигранных призов
+    won_prizes = set(json.loads(user.get("won_prizes") or "[]"))
+
+    # Фильтруем призы, которые ещё не выиграны
+    available_prizes = [p for p in ROULETTE_PRIZES if p["id"] not in won_prizes]
+
+    if not available_prizes:
+        return "all_won"  # Все призы уже выиграны
+
+    # Выбираем случайный приз из доступных (с учетом веса)
+    total_weight = sum(p["weight"] for p in available_prizes)
+    r = random.randint(1, total_weight)
+    current = 0
+    prize = None
+    for p in available_prizes:
+        current += p["weight"]
+        if r <= current:
+            prize = p
+            break
+
+    if not prize:
+        return None
+
+    # Обновляем базу данных
+    with database() as db:
+        if prize["id"] in ("immunity_warning", "immunity_reprimand"):
+            immunities = json.loads(user.get("immunities") or "{}")
+            immunities[prize["id"]] = immunities.get(prize["id"], 0) + 1
+            won_prizes.add(prize["id"])
+            db.execute(
+                "UPDATE users SET last_roulette = ?, immunities = ?, won_prizes = ? WHERE vk_id = ?",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(immunities), json.dumps(list(won_prizes)), vk_id)
+            )
+        elif prize["id"] == "remove_warning":
+            won_prizes.add(prize["id"])
+            db.execute(
+                "UPDATE users SET last_roulette = ?, warnings = MAX(0, warnings - 1), won_prizes = ? WHERE vk_id = ?",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
+            )
+        elif prize["id"] == "remove_reprimand":
+            won_prizes.add(prize["id"])
+            db.execute(
+                "UPDATE users SET last_roulette = ?, reprimands = MAX(0, reprimands - 1), won_prizes = ? WHERE vk_id = ?",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
+            )
+        else:
+            won_prizes.add(prize["id"])
+            db.execute(
+                "UPDATE users SET last_roulette = ?, won_prizes = ? WHERE vk_id = ?",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
+            )
+
+    return prize["text"]
+
+
+def format_time_left(seconds):
+    if seconds <= 0:
+        return "Доступно сейчас"
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+
+    parts = []
+    if days > 0:
+        parts.append(f"{days} дн.")
+    if hours > 0:
+        parts.append(f"{hours} ч.")
+    if minutes > 0:
+        parts.append(f"{minutes} мин.")
+
+    return " ".join(parts) if parts else "меньше минуты"
+
+
+# ============================================================
 # KEYBOARDS
 # ============================================================
 
@@ -223,6 +341,7 @@ def main_menu(role):
         kb.add_line()
 
     add_button(kb, "📊 Моя статистика", "my_stats")
+    add_button(kb, "🎰 Рулетка", "roulette", VkKeyboardColor.POSITIVE)
 
     if role == "member":
         kb.add_line()
@@ -234,7 +353,6 @@ def main_menu(role):
 def admin_panel_keyboard(role):
     kb = VkKeyboard(one_time=False)
 
-    # Every admin can issue or remove warnings/reprimands.
     add_button(kb, "⚠️ Выдать предупреждение", "give_warning")
     add_button(kb, "➖ Снять предупреждение", "remove_warning")
 
@@ -245,18 +363,15 @@ def admin_panel_keyboard(role):
     kb.add_line()
     add_button(kb, "👥 Список участников", "members")
 
-    # Junior admin can add only members.
     if role == "junior":
         kb.add_line()
         add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
 
-    # Senior can add junior admins and members.
     if role == "senior":
         kb.add_line()
         add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
         add_button(kb, "➕ Добавить младшего", "add_junior", VkKeyboardColor.POSITIVE)
 
-    # Owner can manage all roles.
     if role == "owner":
         kb.add_line()
         add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
@@ -356,7 +471,6 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
             return
 
-        # Moderation actions apply to members only.
         if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand"):
             if target["role"] != "member":
                 pending.pop(user_id, None)
@@ -382,7 +496,6 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         if task == "remove_user":
-            # Owner may remove any non-owner. Senior may remove junior/member.
             if target["role"] == "owner":
                 pending.pop(user_id, None)
                 send(vk, peer_id, "Нельзя удалить владельца.", main_menu(role))
@@ -438,7 +551,6 @@ def handle_message(vk, message):
     user_id = int(message.get("from_id", 0))
     peer_id = int(message.get("peer_id", 0))
 
-    # Process private messages from real VK users only.
     if user_id <= 0 or peer_id != user_id:
         return
 
@@ -447,13 +559,11 @@ def handle_message(vk, message):
 
     user = get_user(user_id)
 
-    # Unregistered users receive absolutely no response.
     if not user:
         return
 
     role = user["role"]
 
-    # A pending text step is processed before regular menu actions.
     if user_id in pending and text and action not in ("menu", "admin_panel"):
         finish_pending(vk, peer_id, user_id, role, pending[user_id], text)
         return
@@ -481,6 +591,17 @@ def handle_message(vk, message):
 
     if action == "my_stats":
         stats = get_user(user_id)
+        can_spin, seconds_left = can_spin_roulette(stats)
+        
+        roulette_status = "Доступна!" if can_spin else f"Через {format_time_left(seconds_left)}"
+        
+        immunities = json.loads(stats.get("immunities") or "{}")
+        immunity_text = ""
+        if immunities.get("immunity_warning", 0) > 0:
+            immunity_text += f"\n🛡 Иммунитетов от предупреждения: {immunities['immunity_warning']}"
+        if immunities.get("immunity_reprimand", 0) > 0:
+            immunity_text += f"\n🛡 Иммунитетов от выговора: {immunities['immunity_reprimand']}"
+
         send(
             vk,
             peer_id,
@@ -488,9 +609,41 @@ def handle_message(vk, message):
             f"Привет, {display_name(user)}!\n"
             f"👤 Статус: {ROLE_NAMES[role]}\n"
             f"⚠️ Предупреждения: {stats['warnings']}\n"
-            f"🔴 Выговоры: {stats['reprimands']}",
+            f"🔴 Выговоры: {stats['reprimands']}\n"
+            f"🎰 Рулетка: {roulette_status}"
+            f"{immunity_text}",
             main_menu(role)
         )
+        return
+
+    if action == "roulette":
+        can_spin, seconds_left = can_spin_roulette(user)
+        if not can_spin:
+            send(
+                vk, peer_id,
+                f"🎰 Рулетка пока недоступна.\n"
+                f"Следующая попытка через: {format_time_left(seconds_left)}",
+                main_menu(role)
+            )
+            return
+
+        prize = spin_roulette(user_id)
+        if prize == "all_won":
+            send(
+                vk, peer_id,
+                "🎉 Ты уже выиграл все возможные призы! Жди следующих обновлений.",
+                main_menu(role)
+            )
+        elif prize:
+            send(
+                vk, peer_id,
+                f"🎉 Ты крутанул рулетку и выиграл:\n\n"
+                f"🏆 {prize}\n\n"
+                f"Следующая попытка будет доступна через 30 дней.",
+                main_menu(role)
+            )
+        else:
+            send(vk, peer_id, "Ошибка при вращении рулетки. Попробуй позже.", main_menu(role))
         return
 
     if action == "my_status":
@@ -530,10 +683,6 @@ def handle_message(vk, message):
         send(vk, peer_id, "🛡 АДМИНИСТРАТОРЫ\n\n" + "\n\n".join(lines)[:3500], back_keyboard())
         return
 
-    # Permissions to add users:
-    # Owner: senior, junior, member.
-    # Senior: junior, member.
-    # Junior: member only.
     add_actions = {
         "add_member": ("owner", "senior", "junior"),
         "add_junior": ("owner", "senior"),
@@ -552,7 +701,6 @@ def handle_message(vk, message):
         )
         return
 
-    # Warning / reprimand management: senior and junior admins.
     moderation_actions = (
         "give_warning",
         "remove_warning",
@@ -591,7 +739,6 @@ def handle_message(vk, message):
         )
         return
 
-    # Registered users who send another text get their menu again.
     if text:
         send(vk, peer_id, "Выбери действие с помощью кнопок меню.", main_menu(role))
 
