@@ -226,6 +226,31 @@ def log_to_google_sheet(target, event_name, admin_id):
         logger.exception("Could not write moderation event to Google Sheets")
 
 
+
+def delete_from_google_sheet(vk_id):
+    """Delete every Google Sheets history row belonging to this VK user."""
+    if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
+        logger.info("Google Sheets logging is not configured; skipping user deletion.")
+        return
+
+    payload = {
+        "token": GOOGLE_SHEETS_TOKEN,
+        "action": "delete_user",
+        "user_id": vk_id,
+    }
+    request = urllib.request.Request(
+        GOOGLE_SHEETS_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if response.status < 200 or response.status >= 300:
+                logger.warning("Google Sheets delete returned HTTP %s", response.status)
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        logger.exception("Could not delete user history from Google Sheets")
+
 def change_stat(vk_id, column, delta):
     if column not in ("warnings", "reprimands", "inactives"):
         return None
@@ -693,7 +718,9 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 send(vk, peer_id, "Старший администратор не может удалить другого старшего.", main_menu(role))
                 return
 
-            remove_user(target_id)
+            removed = remove_user(target_id)
+            if removed:
+                delete_from_google_sheet(target_id)
             pending.pop(user_id, None)
             send(vk, peer_id, f"Пользователь {display_name(target)} удалён из бота.", main_menu(role))
             return
