@@ -3,6 +3,8 @@ import json
 import sqlite3
 import logging
 import random
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 
@@ -19,6 +21,8 @@ TOKEN = os.getenv("VK_GROUP_TOKEN")
 GROUP_ID = os.getenv("VK_GROUP_ID")
 OWNER_ID = os.getenv("OWNER_ID")
 DB_PATH = os.getenv("DB_PATH", "data.sqlite3")
+GOOGLE_SHEETS_URL = os.getenv("GOOGLE_SHEETS_URL")
+GOOGLE_SHEETS_TOKEN = os.getenv("GOOGLE_SHEETS_TOKEN")
 
 if not TOKEN or not GROUP_ID or not OWNER_ID:
     raise RuntimeError(
@@ -191,6 +195,35 @@ def get_users(role=None):
                     nickname COLLATE NOCASE
             """).fetchall()
         return [dict(row) for row in rows]
+
+
+def log_to_google_sheet(target, event_name, admin_id):
+    """Send a moderation event to Google Sheets; SQLite remains the primary database."""
+    if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
+        logger.info("Google Sheets logging is not configured; skipping event.")
+        return
+
+    payload = {
+        "token": GOOGLE_SHEETS_TOKEN,
+        "user_id": target["vk_id"],
+        "name": display_name(target),
+        "event": event_name,
+        "reason": "",
+        "admin": admin_id,
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+    }
+    request = urllib.request.Request(
+        GOOGLE_SHEETS_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if response.status < 200 or response.status >= 300:
+                logger.warning("Google Sheets returned HTTP %s", response.status)
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        logger.exception("Could not write moderation event to Google Sheets")
 
 
 def change_stat(vk_id, column, delta):
@@ -606,6 +639,15 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             elif result == "not_member":
                 answer = "Это действие доступно только для участников."
             else:
+                event_names = {
+                    ("warnings", 1): "Выдано предупреждение",
+                    ("warnings", -1): "Снято предупреждение",
+                    ("reprimands", 1): "Выдан выговор",
+                    ("reprimands", -1): "Снят выговор",
+                    ("inactives", 1): "Выдан неактив",
+                    ("inactives", -1): "Снят неактив",
+                }
+                log_to_google_sheet(target, event_names[(column, delta)], user_id)
                 answer = (
                     f"Готово!\n"
                     f"Участник: {display_name(target)}\n"
