@@ -264,7 +264,7 @@ def change_stat(vk_id, column, delta):
         if not row:
             return None
 
-        if row["role"] != "member":
+        if row["role"] not in ("member", "owner"):
             return "not_member"
 
         current = int(row[column])
@@ -617,7 +617,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         target_id = int(value)
-        if target_id <= 0 or target_id == OWNER_ID or target_id == user_id:
+        if target_id <= 0 or (target_id == user_id and role != "owner"):
             pending.pop(user_id, None)
             send(vk, peer_id, "Этот VK ID нельзя использовать.", main_menu(role))
             return
@@ -643,9 +643,9 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand", "give_inactive", "remove_inactive"):
-            if target["role"] != "member":
+            if target["role"] not in ("member", "owner"):
                 pending.pop(user_id, None)
-                send(vk, peer_id, "Предупреждения, выговоры и неактивы можно менять только участникам.", main_menu(role))
+                send(vk, peer_id, "Предупреждения, выговоры и неактивы можно менять только участникам и владельцу.", main_menu(role))
                 return
 
             if "warning" in task:
