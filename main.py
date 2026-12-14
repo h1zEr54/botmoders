@@ -200,8 +200,8 @@ def get_users(role=None):
 def log_to_google_sheet(target, event_name, admin_id):
     """Update warning/reprimand counters in the new roster sheet."""
     if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
-        logger.info("Google Sheets logging is not configured; skipping stat update.")
-        return
+        logger.warning("Google Sheets is not configured; stat update skipped.")
+        return False, "Google Sheets не настроены"
 
     payload = {
         "token": GOOGLE_SHEETS_TOKEN,
@@ -219,10 +219,13 @@ def log_to_google_sheet(target, event_name, admin_id):
         with urllib.request.urlopen(request, timeout=10) as response:
             result = json.loads(response.read().decode("utf-8"))
             if response.status < 200 or response.status >= 300 or not result.get("ok"):
+                error = result.get("error", "неизвестная ошибка")
                 logger.warning("Google Sheets stat update failed: %s", result)
-    except (urllib.error.URLError, TimeoutError, ValueError):
+                return False, error
+            return True, None
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         logger.exception("Could not update moderation stats in Google Sheets")
-
+        return False, str(exc)
 
 
 def delete_from_google_sheet(vk_id):
@@ -669,12 +672,20 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                     ("inactives", 1): "Выдан неактив",
                     ("inactives", -1): "Снят неактив",
                 }
-                log_to_google_sheet(target, event_names[(column, delta)], user_id)
+                synced, sync_error = log_to_google_sheet(
+                    target, event_names[(column, delta)], user_id
+                )
                 answer = (
-                    f"Готово!\n"
-                    f"Участник: {display_name(target)}\n"
+                    f"Готово!\\n"
+                    f"Участник: {display_name(target)}\\n"
                     f"{STAT_NAMES[column].capitalize()}: {result}"
                 )
+                if not synced:
+                    answer += (
+                        "\\n\\n⚠️ В боте статистика изменена, "
+                        "но Google Таблицы не обновились."
+                        f"\\nПричина: {sync_error}"
+                    )
             send(vk, peer_id, answer, main_menu(role))
             return
 
