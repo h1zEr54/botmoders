@@ -516,43 +516,43 @@ def main_menu(role):
 def admin_panel_keyboard(role):
     kb = VkKeyboard(one_time=False)
 
-    add_button(kb, "⚠️ Выдать предупреждение", "give_warning")
-    add_button(kb, "➖ Снять предупреждение", "remove_warning")
+    # Взыскания — по две кнопки в строке
+    add_button(kb, "⚠️ Предупреждение +", "give_warning")
+    add_button(kb, "🔴 Выговор +", "give_reprimand")
 
     kb.add_line()
-    add_button(kb, "🔴 Выдать выговор", "give_reprimand")
-    add_button(kb, "➖ Снять выговор", "remove_reprimand")
+    add_button(kb, "➖ Предупреждение", "remove_warning")
+    add_button(kb, "➖ Выговор", "remove_reprimand")
 
     kb.add_line()
-    add_button(kb, "😴 Выдать неактив", "give_inactive")
-    add_button(kb, "➖ Снять неактив", "remove_inactive")
+    add_button(kb, "😴 Неактив +", "give_inactive")
+    add_button(kb, "➖ Неактив", "remove_inactive")
 
     kb.add_line()
     add_button(kb, "📈 Повышение", "promote_user", VkKeyboardColor.POSITIVE)
-    
-    kb.add_line()
-    add_button(kb, "👥 Список участников", "members")
+    add_button(kb, "👥 Участники", "members")
 
     if role in ("owner", "senior", "junior"):
+        kb.add_line()
         add_button(kb, "🎰 Выдать рулетку", "grant_roulette", VkKeyboardColor.POSITIVE)
 
     if role == "junior":
         kb.add_line()
-        add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
+        add_button(kb, "➕ Участник", "add_member", VkKeyboardColor.POSITIVE)
 
     if role == "senior":
         kb.add_line()
-        add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
-        add_button(kb, "➕ Добавить младшего", "add_junior", VkKeyboardColor.POSITIVE)
+        add_button(kb, "➕ Участник", "add_member", VkKeyboardColor.POSITIVE)
+        add_button(kb, "➕ Младший", "add_junior", VkKeyboardColor.POSITIVE)
 
     if role == "owner":
         kb.add_line()
-        add_button(kb, "➕ Добавить участника", "add_member", VkKeyboardColor.POSITIVE)
-        add_button(kb, "➕ Добавить младшего", "add_junior", VkKeyboardColor.POSITIVE)
+        add_button(kb, "➕ Участник", "add_member", VkKeyboardColor.POSITIVE)
+        add_button(kb, "➕ Младший", "add_junior", VkKeyboardColor.POSITIVE)
 
         kb.add_line()
-        add_button(kb, "➕ Добавить старшего", "add_senior", VkKeyboardColor.POSITIVE)
-        add_button(kb, "👥 Администраторы", "admins")
+        add_button(kb, "➕ Старший", "add_senior", VkKeyboardColor.POSITIVE)
+        add_button(kb, "🛡 Администраторы", "admins")
 
     if role in ("owner", "senior"):
         kb.add_line()
@@ -561,7 +561,6 @@ def admin_panel_keyboard(role):
     kb.add_line()
     add_button(kb, "⬅️ В главное меню", "menu")
     return kb.get_keyboard()
-
 
 def back_keyboard():
     kb = VkKeyboard(one_time=False)
