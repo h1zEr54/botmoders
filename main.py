@@ -198,19 +198,16 @@ def get_users(role=None):
 
 
 def log_to_google_sheet(target, event_name, admin_id):
-    """Send a moderation event to Google Sheets; SQLite remains the primary database."""
+    """Update warning/reprimand counters in the new roster sheet."""
     if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
-        logger.info("Google Sheets logging is not configured; skipping event.")
+        logger.info("Google Sheets logging is not configured; skipping stat update.")
         return
 
     payload = {
         "token": GOOGLE_SHEETS_TOKEN,
+        "action": "update_stat",
         "user_id": target["vk_id"],
-        "name": display_name(target),
         "event": event_name,
-        "reason": "",
-        "admin": admin_id,
-        "date": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
     }
     request = urllib.request.Request(
         GOOGLE_SHEETS_URL,
@@ -220,10 +217,11 @@ def log_to_google_sheet(target, event_name, admin_id):
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            if response.status < 200 or response.status >= 300:
-                logger.warning("Google Sheets returned HTTP %s", response.status)
+            result = json.loads(response.read().decode("utf-8"))
+            if response.status < 200 or response.status >= 300 or not result.get("ok"):
+                logger.warning("Google Sheets stat update failed: %s", result)
     except (urllib.error.URLError, TimeoutError, ValueError):
-        logger.exception("Could not write moderation event to Google Sheets")
+        logger.exception("Could not update moderation stats in Google Sheets")
 
 
 
