@@ -696,10 +696,8 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         if task == "promote_user":
-            if target["role"] != "member":
-                pending.pop(user_id, None)
-                send(vk, peer_id, "Повышать можно только участников.", main_menu(role))
-                return
+            # Повышение должности доступно для любой зарегистрированной роли,
+            # включая владельца и самого себя (для владельца).
 
             state["target_id"] = target_id
             state["step"] = "promote_rank"
