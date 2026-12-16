@@ -562,6 +562,9 @@ def admin_panel_keyboard(role):
 
     kb.add_line()
     add_button(kb, "📈 Повышение", "promote_user", VkKeyboardColor.POSITIVE)
+    add_button(kb, "📉 Понижение", "demote_user", VkKeyboardColor.NEGATIVE)
+
+    kb.add_line()
     add_button(kb, "👥 Участники", "members")
 
     if role in ("owner", "senior", "junior"):
@@ -596,6 +599,20 @@ def admin_panel_keyboard(role):
 
 def back_keyboard():
     kb = VkKeyboard(one_time=False)
+    add_button(kb, "⬅️ Назад", "admin_panel")
+    return kb.get_keyboard()
+
+def rank_selection_keyboard():
+    kb = VkKeyboard(one_time=False)
+    for index, rank in enumerate(MOD_RANKS):
+        kb.add_button(
+            rank,
+            color=VkKeyboardColor.PRIMARY,
+            payload={"action": "select_rank", "rank": rank}
+        )
+        if index % 2 == 1 and index < len(MOD_RANKS) - 1:
+            kb.add_line()
+    kb.add_line()
     add_button(kb, "⬅️ Назад", "admin_panel")
     return kb.get_keyboard()
 
@@ -735,14 +752,17 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 send(vk, peer_id, "Ошибка при выдаче рулетки. Попробуй позже.", main_menu(role))
             return
 
-        if task == "promote_user":
-            # Повышение должности доступно для любой зарегистрированной роли,
-            # включая владельца и самого себя (для владельца).
-
+        if task in ("promote_user", "demote_user"):
+            # Новая должность выбирается кнопкой после ввода VK ID.
             state["target_id"] = target_id
-            state["step"] = "promote_rank"
+            state["step"] = "choose_rank"
             pending[user_id] = state
-            send(vk, peer_id, "Отправь название должности (например: Модератор):", back_keyboard())
+            prompt = (
+                "Выбери должность, на которую нужно повысить участника:"
+                if task == "promote_user"
+                else "Выбери должность, на которую нужно понизить участника:"
+            )
+            send(vk, peer_id, prompt, rank_selection_keyboard())
             return
 
         if task == "remove_user":
@@ -794,8 +814,8 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             main_menu(role)
         )
 
-    elif state["step"] == "promote_rank":
-        rank = value.strip()
+    elif state["step"] == "choose_rank":
+        rank = str(value).strip()
         if rank not in MOD_RANKS:
             send(vk, peer_id, f"Такой должности нет. Доступные: {', '.join(MOD_RANKS)}. Попробуй ещё раз.", back_keyboard())
             return
@@ -845,6 +865,20 @@ def handle_message(vk, message):
         return
 
     role = user["role"]
+
+    if action == "select_rank" and user_id in pending:
+        payload = message.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, TypeError):
+                payload = {}
+        rank = payload.get("rank") if isinstance(payload, dict) else None
+        if pending[user_id].get("step") == "choose_rank" and rank in MOD_RANKS:
+            finish_pending(vk, peer_id, user_id, role, pending[user_id], rank)
+        else:
+            send(vk, peer_id, "Выбор должности устарел. Начни действие заново.", main_menu(role))
+        return
 
     if user_id in pending and text and action not in ("menu", "admin_panel"):
         finish_pending(vk, peer_id, user_id, role, pending[user_id], text)
@@ -1018,15 +1052,20 @@ def handle_message(vk, message):
         )
         return
 
-    if action == "promote_user":
+    if action in ("promote_user", "demote_user"):
         if role not in ("owner", "senior", "junior"):
             send(vk, peer_id, "Недостаточно прав.", main_menu(role))
             return
 
+        prompt = (
+            "Отправь VK ID участника, которого нужно повысить:"
+            if action == "promote_user"
+            else "Отправь VK ID участника, которого нужно понизить:"
+        )
         ask(
             vk, peer_id, user_id,
-            {"task": "promote_user", "step": "target_id"},
-            "Отправь VK ID участника, которого нужно повысить:"
+            {"task": action, "step": "target_id"},
+            prompt
         )
         return
 
