@@ -480,13 +480,44 @@ def grant_roulette(vk_id):
 # PROMOTION LOGIC
 # ============================================================
 
+def update_position_in_google_sheet(vk_id, new_rank):
+    if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
+        return False, "Google Sheets не настроены"
+
+    payload = {
+        "token": GOOGLE_SHEETS_TOKEN,
+        "action": "update_position",
+        "user_id": vk_id,
+        "new_rank": new_rank,
+    }
+    request = urllib.request.Request(
+        GOOGLE_SHEETS_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            if response.status < 200 or response.status >= 300 or not result.get("ok"):
+                return False, result.get("error", "Неизвестная ошибка Google Таблиц")
+            return True, None
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        logger.exception("Could not update moderator position in Google Sheets")
+        return False, str(exc)
+
+
 def promote_user(vk_id, new_rank):
+    synced, sync_error = update_position_in_google_sheet(vk_id, new_rank)
+    if not synced:
+        return False, sync_error
+
     with database() as db:
-        db.execute(
+        cursor = db.execute(
             "UPDATE users SET mod_rank = ?, last_promotion = ? WHERE vk_id = ?",
             (new_rank, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), vk_id)
         )
-        return db.total_changes > 0
+        return cursor.rowcount > 0, None
 
 
 # ============================================================
@@ -770,18 +801,25 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         target_id = state["target_id"]
-        if promote_user(target_id, rank):
+        promoted, promotion_error = promote_user(target_id, rank)
+        if promoted:
             pending.pop(user_id, None)
             send(
                 vk, peer_id,
-                f"✅ Повышение выдано!\n\n"
+                f"✅ Должность изменена!\n\n"
                 f"👤 Участник: VK ID {target_id}\n"
-                f"📈 Новая должность: {rank}",
+                f"📈 Новая должность: {rank}\n"
+                f"📅 Дни на посту сброшены до 0.",
                 main_menu(role)
             )
         else:
             pending.pop(user_id, None)
-            send(vk, peer_id, "Ошибка при повышении. Попробуй позже.", main_menu(role))
+            send(
+                vk, peer_id,
+                "❌ Не удалось изменить должность в таблице.\n"
+                f"Причина: {promotion_error or 'Пользователь не найден в базе бота.'}",
+                main_menu(role)
+            )
         return
 
 
