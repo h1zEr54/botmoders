@@ -113,6 +113,14 @@ def init_database():
         """)
 
         db.execute("""
+            CREATE TABLE IF NOT EXISTS onboarding (
+                vk_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        db.execute("""
             UPDATE users
             SET role = 'senior'
             WHERE role = 'owner' AND vk_id != ?
@@ -195,6 +203,57 @@ def get_users(role=None):
                     nickname COLLATE NOCASE
             """).fetchall()
         return [dict(row) for row in rows]
+
+
+def sheets_request(payload):
+    if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
+        return False, "Google Таблицы не настроены", None
+    data = {"token": GOOGLE_SHEETS_TOKEN, **payload}
+    request = urllib.request.Request(
+        GOOGLE_SHEETS_URL,
+        data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            if response.status < 200 or response.status >= 300 or not result.get("ok"):
+                return False, result.get("error", "Неизвестная ошибка"), result
+            return True, None, result
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        logger.exception("Google Sheets request failed")
+        return False, str(exc), None
+
+
+def get_onboarding(vk_id):
+    with database() as db:
+        row = db.execute(
+            "SELECT state, completed FROM onboarding WHERE vk_id = ?", (vk_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {"state": json.loads(row["state"]), "completed": bool(row["completed"])}
+
+
+def save_onboarding(vk_id, state, completed=False):
+    with database() as db:
+        db.execute("""
+            INSERT INTO onboarding (vk_id, state, completed) VALUES (?, ?, ?)
+            ON CONFLICT(vk_id) DO UPDATE SET state=excluded.state, completed=excluded.completed
+        """, (vk_id, json.dumps(state, ensure_ascii=False), int(completed)))
+
+
+def sheets_user_exists(vk_id):
+    ok, error, result = sheets_request({"action": "check_user", "user_id": vk_id})
+    if not ok:
+        return None, error
+    return bool(result.get("exists")), None
+
+
+def register_in_google_sheet(vk_id, data):
+    payload = {"action": "register_user", "user_id": vk_id, **data}
+    return sheets_request(payload)
 
 
 def log_to_google_sheet(target, event_name, admin_id):
@@ -814,6 +873,77 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             main_menu(role)
         )
 
+    elif state.get("task") == "onboarding":
+        fields = [
+            ("nickname", "nickname"),
+            ("email", "email"),
+            ("timezone", "timezone"),
+            ("telegram", "telegram"),
+            ("telegram_id", "telegram_id"),
+            ("forum", "forum"),
+            ("discord", "discord"),
+            ("discord_id", "discord_id"),
+            ("age", "age"),
+        ]
+        current = state.get("step")
+        if current == "age":
+            if not value.isdigit() or not (1 <= int(value) <= 99):
+                send(vk, peer_id, "Укажи возраст числом.", back_keyboard())
+                return
+            state["age"] = int(value)
+            state["appointment_date"] = datetime.now().strftime("%d.%m.%Y")
+            ok, error, result = register_in_google_sheet(state["vk_id"], state)
+            if not ok:
+                save_onboarding(state["vk_id"], state, False)
+                pending.pop(user_id, None)
+                send(vk, peer_id, "Не удалось сохранить анкету в таблицу. Данные сохранены в боте — отправь любое сообщение, чтобы попробовать снова.\nПричина: " + str(error), main_menu(role))
+                return
+            save_onboarding(state["vk_id"], state, True)
+            pending.pop(user_id, None)
+            user = get_user(user_id)
+            if user:
+                with database() as db:
+                    db.execute("UPDATE users SET nickname=? WHERE vk_id=?", (state["nickname"], user_id))
+            send(vk, peer_id, "✅ Анкета успешно сохранена! Добро пожаловать.", main_menu(role))
+            return
+
+        next_steps = {
+            "nickname": ("email", "Введи адрес электронной почты:"),
+            "email": ("timezone", "Укажи часовой пояс (например, +4):"),
+            "timezone": ("telegram", "Укажи Telegram username:"),
+            "telegram": ("telegram_id", "Укажи Telegram ID:"),
+            "telegram_id": ("forum", "Отправь ссылку на профиль форума:"),
+            "forum": ("discord", "Укажи Discord username:"),
+            "discord": ("discord_id", "Укажи Discord ID:"),
+            "discord_id": ("age", "Укажи возраст числом:"),
+        }
+        field = current
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 250:
+            send(vk, peer_id, "Ответ не должен быть пустым или слишком длинным. Попробуй ещё раз.", back_keyboard())
+            return
+        if field == "email" and ("@" not in cleaned or "." not in cleaned.split("@")[-1]):
+            send(vk, peer_id, "Похоже, адрес электронной почты указан неверно. Попробуй ещё раз.")
+            return
+        if field == "forum" and not cleaned.lower().startswith(("https://", "http://")):
+            send(vk, peer_id, "Нужна полная ссылка, начинающаяся с https:// или http://.")
+            return
+        if field in ("telegram_id", "discord_id") and not cleaned.isdigit():
+            send(vk, peer_id, "ID должен содержать только цифры.")
+            return
+        if field == "timezone":
+            if not cleaned.upper().startswith("MSK"):
+                cleaned = "MSK " + cleaned if cleaned.startswith(("+", "-")) else "MSK +" + cleaned
+        if field == "telegram" and not cleaned.startswith("@"):
+            cleaned = "@" + cleaned
+        state[field] = cleaned
+        next_step, prompt = next_steps[current]
+        state["step"] = next_step
+        save_onboarding(state["vk_id"], state, False)
+        pending[user_id] = state
+        send(vk, peer_id, prompt, back_keyboard())
+        return
+
     elif state["step"] == "choose_rank":
         rank = str(value).strip()
         if rank not in MOD_RANKS:
@@ -865,6 +995,39 @@ def handle_message(vk, message):
         return
 
     role = user["role"]
+
+    # First-time roster registration. Progress is persisted in SQLite.
+    onboarding = get_onboarding(user_id)
+    if not onboarding or not onboarding["completed"]:
+        if user_id not in pending:
+            if onboarding and onboarding["state"]:
+                state = onboarding["state"]
+                pending[user_id] = state
+                prompt_by_step = {
+                    "nickname": "Заполним анкету модератора. Введи никнейм:",
+                    "email": "Введи адрес электронной почты:",
+                    "timezone": "Укажи часовой пояс (например, +4):",
+                    "telegram": "Укажи Telegram username:",
+                    "telegram_id": "Укажи Telegram ID:",
+                    "forum": "Отправь ссылку на профиль форума:",
+                    "discord": "Укажи Discord username:",
+                    "discord_id": "Укажи Discord ID:",
+                    "age": "Укажи возраст числом:",
+                }
+                send(vk, peer_id, "Продолжим заполнение анкеты.\n" + prompt_by_step.get(state.get("step"), "Введи никнейм:"), back_keyboard())
+                return
+            exists, error = sheets_user_exists(user_id)
+            if exists is None:
+                send(vk, peer_id, "Не удалось проверить Google Таблицу. Анкета пока не начата — попробуй позже.\nПричина: " + str(error))
+                return
+            if exists:
+                save_onboarding(user_id, {}, True)
+            else:
+                state = {"task": "onboarding", "vk_id": user_id, "step": "nickname"}
+                save_onboarding(user_id, state, False)
+                pending[user_id] = state
+                send(vk, peer_id, "Привет! Перед началом работы заполни короткую анкету модератора.\n\nВведи никнейм:", back_keyboard())
+                return
 
     if action == "select_rank" and user_id in pending:
         payload = message.get("payload")
