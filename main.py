@@ -3,6 +3,8 @@ import json
 import sqlite3
 import logging
 import random
+import threading
+import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta
@@ -1264,6 +1266,44 @@ def handle_message(vk, message):
 # START
 # ============================================================
 
+def application_notification_worker(vk):
+    """Poll the Applications sheet and notify all bot administrators."""
+    while True:
+        try:
+            ok, error, result = sheets_request({"action": "get_new_applications"})
+            if ok:
+                applications = result.get("applications", [])
+                admins = [row for row in get_users()
+                          if row["role"] in ("owner", "senior", "junior")]
+                for application in applications:
+                    row_id = application.get("id")
+                    message = (
+                        "📩 Поступила новая заявка!\n\n"
+                        "🎖 Должность: Младший модератор\n"
+                        f"🎮 Игровой ник: {application.get('nickname') or 'Не указан'}\n"
+                        f"👤 Имя: {application.get('applicant') or 'Не указано'}\n"
+                        f"🕒 Время: {application.get('submitted_at') or 'Не указано'}"
+                    )
+                    for admin in admins:
+                        try:
+                            vk.messages.send(user_id=int(admin["vk_id"]),
+                                             message=message, random_id=0)
+                        except Exception:
+                            logger.exception("Could not notify admin VK ID %s", admin["vk_id"])
+                    if row_id is not None:
+                        ack_ok, ack_error, _ = sheets_request({
+                            "action": "mark_application_notified",
+                            "application_id": row_id
+                        })
+                        if not ack_ok:
+                            logger.warning("Could not mark application %s: %s", row_id, ack_error)
+            else:
+                logger.warning("Application polling failed: %s", error)
+        except Exception:
+            logger.exception("Application notification worker failed")
+        time.sleep(30)
+
+
 def main():
     init_database()
     check_monthly_reset()
@@ -1271,6 +1311,16 @@ def main():
     session = vk_api.VkApi(token=TOKEN)
     vk = session.get_api()
     longpoll = VkBotLongPoll(session, GROUP_ID)
+
+    if GOOGLE_SHEETS_URL and GOOGLE_SHEETS_TOKEN:
+        threading.Thread(
+            target=application_notification_worker,
+            args=(vk,),
+            daemon=True
+        ).start()
+        logger.info("Google Sheets application notifications enabled.")
+    else:
+        logger.warning("Google Sheets notifications disabled: URL/token not configured.")
 
     logger.info("VK admin bot started. Group ID: %s", GROUP_ID)
 
