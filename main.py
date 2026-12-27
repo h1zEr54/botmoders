@@ -155,6 +155,15 @@ def init_database():
             ON CONFLICT(vk_id) DO UPDATE SET role = 'owner'
         """, (OWNER_ID, OWNER_ID))
 
+        # Every complete pair of warnings becomes one reprimand.
+        # This also repairs old local counters on the next bot restart.
+        db.execute("""
+            UPDATE users
+            SET reprimands = reprimands + (warnings / 2),
+                warnings = warnings % 2
+            WHERE warnings >= 2
+        """)
+
 
 def get_meta(key):
     with database() as db:
@@ -420,6 +429,63 @@ def change_stat(vk_id, column, delta):
 
 
 # ============================================================
+def change_stat(vk_id, column, delta):
+    if column not in ("warnings", "reprimands", "inactives"):
+        return None
+
+    with database() as db:
+        row = db.execute(
+            "SELECT role, warnings, reprimands, inactives FROM users WHERE vk_id = ?",
+            (vk_id,)
+        ).fetchone()
+
+        if not row:
+            return None
+
+        if row["role"] not in ("member", "owner"):
+            return "not_member"
+
+        current = int(row[column])
+        updated = max(0, current + delta)
+
+        db.execute(
+            f"UPDATE users SET {column} = ? WHERE vk_id = ?",
+            (updated, vk_id)
+        )
+        return updated
+
+
+def give_warning_with_conversion(vk_id):
+    """Add one warning; every complete pair converts into one reprimand."""
+    with database() as db:
+        row = db.execute(
+            "SELECT role, warnings, reprimands FROM users WHERE vk_id = ?",
+            (vk_id,)
+        ).fetchone()
+
+        if not row:
+            return None
+        if row["role"] not in ("member", "owner"):
+            return "not_member"
+
+        total_warnings = int(row["warnings"]) + 1
+        converted = total_warnings // 2
+        warnings_left = total_warnings % 2
+        reprimands_now = int(row["reprimands"]) + converted
+
+        db.execute("""
+            UPDATE users
+            SET warnings = ?, reprimands = ?
+            WHERE vk_id = ?
+        """, (warnings_left, reprimands_now, vk_id))
+
+        return {
+            "warnings": warnings_left,
+            "reprimands": reprimands_now,
+            "converted": converted,
+        }
+
+
 # MONTHLY RESET
 # ============================================================
 
@@ -843,7 +909,10 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 column = "inactives"
 
             delta = -1 if task.startswith("remove_") else 1
-            result = change_stat(target_id, column, delta)
+            if column == "warnings" and delta == 1:
+                result = give_warning_with_conversion(target_id)
+            else:
+                result = change_stat(target_id, column, delta)
             pending.pop(user_id, None)
 
             if result is None:
@@ -862,16 +931,30 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 synced, sync_error = log_to_google_sheet(
                     target, event_names[(column, delta)], user_id
                 )
-                answer = (
-                    f"Готово!\n"
-                    f"Участник: {display_name(target)}\n"
-                    f"{STAT_NAMES[column].capitalize()}: {result}"
-                )
+                if isinstance(result, dict):
+                    answer = (
+                        f"Готово!\\n"
+                        f"Участник: {display_name(target)}\\n"
+                        f"Предупреждений: {result['warnings']}\\n"
+                        f"Выговоров: {result['reprimands']}"
+                    )
+                    if result["converted"]:
+                        answer += (
+                            f"\\n\\n🔄 Автоматически преобразовано: "
+                            f"{result['converted']} предупреждение(й) "
+                            "в выговор(ы)."
+                        )
+                else:
+                    answer = (
+                        f"Готово!\\n"
+                        f"Участник: {display_name(target)}\\n"
+                        f"{STAT_NAMES[column].capitalize()}: {result}"
+                    )
                 if not synced:
                     answer += (
-                        "\n\n⚠️ В боте статистика изменена, "
+                        "\\n\\n⚠️ В боте статистика изменена, "
                         "но Google Таблицы не обновились."
-                        f"\nПричина: {sync_error}"
+                        f"\\nПричина: {sync_error}"
                     )
             send(vk, peer_id, answer, main_menu(role))
             return
