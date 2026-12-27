@@ -1169,7 +1169,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         pending.pop(user_id, None)
         try:
             send(vk, int(request["applicant_id"]),
-                 f"❌ Анкета №{request_id} отклонена.\\nПричина: {reason}\\n"
+                 f"❌ Анкета №{request_id} отклонена.\nПричина: {reason}\n"
                  "Свяжись с администрацией, чтобы исправить данные и отправить анкету повторно.")
         except Exception:
             logger.exception("Could not notify applicant about rejected onboarding %s", request_id)
@@ -1256,21 +1256,21 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
             # Do not write to the roster until a moderator approves the form.
             request_id = create_onboarding_request(user_id, state)
-            save_onboarding(user_id, state, False)
+            save_onboarding(user_id, {"submitted_request_id": request_id}, False)
             pending.pop(user_id, None)
 
             vk_link = f"https://vk.com/id{user_id}"
             message = (
-                f"📩 Новая анкета на добавление в состав №{request_id}\\n\\n"
-                f"👤 Отправитель: {vk_link} (VK ID: {user_id})\\n"
-                f"🎮 Игровой ник: {state.get('nickname') or 'Не указан'}\\n"
-                f"📧 Email: {state.get('email') or 'Не указан'}\\n"
-                f"🕒 Часовой пояс: {state.get('timezone') or 'Не указан'}\\n"
-                f"💬 Telegram: {state.get('telegram') or 'Не указан'}\\n"
-                f"🆔 Telegram ID: {state.get('telegram_id') or 'Не указан'}\\n"
-                f"🌐 Форум: {state.get('forum') or 'Не указан'}\\n"
-                f"🎧 Discord: {state.get('discord') or 'Не указан'}\\n"
-                f"🆔 Discord ID: {state.get('discord_id') or 'Не указан'}\\n"
+                f"📩 Новая анкета на добавление в состав №{request_id}\n\n"
+                f"👤 Отправитель: {vk_link} (VK ID: {user_id})\n"
+                f"🎮 Игровой ник: {state.get('nickname') or 'Не указан'}\n"
+                f"📧 Email: {state.get('email') or 'Не указан'}\n"
+                f"🕒 Часовой пояс: {state.get('timezone') or 'Не указан'}\n"
+                f"💬 Telegram: {state.get('telegram') or 'Не указан'}\n"
+                f"🆔 Telegram ID: {state.get('telegram_id') or 'Не указан'}\n"
+                f"🌐 Форум: {state.get('forum') or 'Не указан'}\n"
+                f"🎧 Discord: {state.get('discord') or 'Не указан'}\n"
+                f"🆔 Discord ID: {state.get('discord_id') or 'Не указан'}\n"
                 f"🎂 Возраст: {state.get('age')}"
             )
             admins = [row for row in get_users()
@@ -1283,7 +1283,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                     logger.exception("Could not notify admin VK ID %s about onboarding", admin["vk_id"])
 
             send(vk, peer_id,
-                 f"✅ Анкета №{request_id} отправлена модерации.\\n"
+                 f"✅ Анкета №{request_id} отправлена модерации.\n"
                  "После проверки ты получишь уведомление о решении.",
                  main_menu(role))
             return
@@ -1382,7 +1382,13 @@ def handle_message(vk, message):
     if not onboarding or not onboarding["completed"]:
         if user_id not in pending:
             if onboarding and onboarding["state"]:
-                state = onboarding["state"]
+                saved_state = onboarding["state"]
+                if saved_state.get("submitted_request_id"):
+                    send(vk, peer_id,
+                         f"⏳ Твоя анкета №{saved_state['submitted_request_id']} уже отправлена модерации. Дождись решения.",
+                         main_menu(role))
+                    return
+                state = saved_state
                 pending[user_id] = state
                 prompt_by_step = {
                     "nickname": "Заполним анкету модератора. Введи никнейм:",
@@ -1574,7 +1580,7 @@ def handle_message(vk, message):
                     WHERE id=? AND status='reviewing' AND reviewed_by=?
                 """, (request_id, user_id))
             send(vk, peer_id,
-                 f"Не удалось добавить пользователя в Google Таблицу. Анкета возвращена на рассмотрение.\\nПричина: {error}",
+                 f"Не удалось добавить пользователя в Google Таблицу. Анкета возвращена на рассмотрение.\nПричина: {error}",
                  admin_panel_keyboard(role))
             return
         if not finish_onboarding_request(request_id, "approved", user_id):
