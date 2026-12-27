@@ -123,6 +123,27 @@ def init_database():
         """)
 
         db.execute("""
+            CREATE TABLE IF NOT EXISTS inactive_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                applicant_id INTEGER NOT NULL,
+                nickname TEXT NOT NULL,
+                vk_id INTEGER NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewed_by INTEGER,
+                rejection_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at TIMESTAMP
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_inactive_requests_applicant
+            ON inactive_requests(applicant_id, id DESC)
+        """)
+
+        db.execute("""
             UPDATE users
             SET role = 'senior'
             WHERE role = 'owner' AND vk_id != ?
@@ -244,6 +265,65 @@ def save_onboarding(vk_id, state, completed=False):
             INSERT INTO onboarding (vk_id, state, completed) VALUES (?, ?, ?)
             ON CONFLICT(vk_id) DO UPDATE SET state=excluded.state, completed=excluded.completed
         """, (vk_id, json.dumps(state, ensure_ascii=False), int(completed)))
+
+
+def create_inactive_request(applicant_id, nickname, vk_id, start_date, end_date, reason):
+    with database() as db:
+        cursor = db.execute("""
+            INSERT INTO inactive_requests
+                (applicant_id, nickname, vk_id, start_date, end_date, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (applicant_id, nickname, vk_id, start_date, end_date, reason))
+        return cursor.lastrowid
+
+
+def get_inactive_request(request_id):
+    with database() as db:
+        row = db.execute(
+            "SELECT * FROM inactive_requests WHERE id = ?", (request_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_user_inactive_requests(applicant_id, limit=10):
+    with database() as db:
+        rows = db.execute("""
+            SELECT id, nickname, vk_id, start_date, end_date, reason, status, rejection_reason
+            FROM inactive_requests
+            WHERE applicant_id = ?
+            ORDER BY id DESC LIMIT ?
+        """, (applicant_id, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def claim_inactive_request(request_id, reviewer_id):
+    with database() as db:
+        cursor = db.execute("""
+            UPDATE inactive_requests
+            SET status = 'reviewing', reviewed_by = ?
+            WHERE id = ? AND status = 'pending'
+        """, (reviewer_id, request_id))
+        return cursor.rowcount == 1
+
+
+def finish_inactive_request(request_id, status, reviewer_id, rejection_reason=None):
+    with database() as db:
+        cursor = db.execute("""
+            UPDATE inactive_requests
+            SET status = ?, reviewed_by = ?, rejection_reason = ?,
+                reviewed_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'reviewing' AND reviewed_by = ?
+        """, (status, reviewer_id, rejection_reason, request_id, reviewer_id))
+        return cursor.rowcount == 1
+
+
+def inactive_moderation_keyboard(request_id):
+    kb = VkKeyboard(one_time=False, inline=True)
+    kb.add_button("✅ Одобрить", color=VkKeyboardColor.POSITIVE,
+                  payload={"action": "inactive_approve", "request_id": request_id})
+    kb.add_button("❌ Отказать", color=VkKeyboardColor.NEGATIVE,
+                  payload={"action": "inactive_reject", "request_id": request_id})
+    return kb.get_keyboard()
 
 
 def sheets_user_exists(vk_id):
@@ -603,6 +683,8 @@ def main_menu(role):
         kb.add_line()
         add_button(kb, "ℹ️ Мой статус", "my_status")
 
+    kb.add_line()
+    add_button(kb, "😴 Неактивы", "inactive_menu")
     return kb.get_keyboard()
 
 
@@ -616,10 +698,6 @@ def admin_panel_keyboard(role):
     kb.add_line()
     add_button(kb, "➖ Предупреждение", "remove_warning")
     add_button(kb, "➖ Выговор", "remove_reprimand")
-
-    kb.add_line()
-    add_button(kb, "😴 Неактив +", "give_inactive")
-    add_button(kb, "➖ Неактив", "remove_inactive")
 
     kb.add_line()
     add_button(kb, "📈 Повышение", "promote_user", VkKeyboardColor.POSITIVE)
@@ -751,7 +829,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
             return
 
-        if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand", "give_inactive", "remove_inactive"):
+        if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand"):
             if target["role"] not in ("member", "owner"):
                 pending.pop(user_id, None)
                 send(vk, peer_id, "Предупреждения, выговоры и неактивы можно менять только участникам и владельцу.", main_menu(role))
@@ -842,6 +920,111 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             pending.pop(user_id, None)
             send(vk, peer_id, f"Пользователь {display_name(target)} удалён из бота.", main_menu(role))
             return
+
+    elif state.get("task") == "inactive_request":
+        step = state["step"]
+        cleaned = value.strip()
+
+        if step == "nickname":
+            if not cleaned or len(cleaned) > 40:
+                send(vk, peer_id, "Никнейм должен содержать от 1 до 40 символов.", back_keyboard())
+                return
+            state["nickname"] = cleaned
+            state["step"] = "vk_id"
+            pending[user_id] = state
+            send(vk, peer_id, "Отправь свой VK ID или ссылку на профиль VK:", back_keyboard())
+            return
+
+        if step == "vk_id":
+            import re
+            match = re.search(r"(?:vk\.com/)?(?:id)?(\d+)", cleaned, re.IGNORECASE)
+            if not match:
+                send(vk, peer_id, "Не удалось распознать VK ID. Отправь число или ссылку вида vk.com/id123.", back_keyboard())
+                return
+            state["vk_id"] = int(match.group(1))
+            if state["vk_id"] <= 0:
+                send(vk, peer_id, "VK ID должен быть положительным числом.", back_keyboard())
+                return
+            state["step"] = "start_date"
+            pending[user_id] = state
+            send(vk, peer_id, "Укажи дату начала неактива в формате ДД.ММ.ГГГГ:", back_keyboard())
+            return
+
+        if step in ("start_date", "end_date"):
+            try:
+                parsed = datetime.strptime(cleaned, "%d.%m.%Y").date()
+            except ValueError:
+                send(vk, peer_id, "Неверная дата. Используй формат ДД.ММ.ГГГГ.", back_keyboard())
+                return
+            state[step] = parsed.strftime("%d.%m.%Y")
+            if step == "start_date":
+                state["step"] = "end_date"
+                pending[user_id] = state
+                send(vk, peer_id, "Укажи дату окончания неактива в формате ДД.ММ.ГГГГ:", back_keyboard())
+                return
+            start_date = datetime.strptime(state["start_date"], "%d.%m.%Y").date()
+            if parsed < start_date:
+                state["step"] = "end_date"
+                pending[user_id] = state
+                send(vk, peer_id, "Дата окончания не может быть раньше даты начала. Укажи её ещё раз:", back_keyboard())
+                return
+            state["step"] = "reason"
+            pending[user_id] = state
+            send(vk, peer_id, "Укажи причину неактива:", back_keyboard())
+            return
+
+        if step == "reason":
+            if not cleaned or len(cleaned) > 1000:
+                send(vk, peer_id, "Причина должна содержать от 1 до 1000 символов.", back_keyboard())
+                return
+            state["reason"] = cleaned
+            request_id = create_inactive_request(
+                user_id, state["nickname"], state["vk_id"],
+                state["start_date"], state["end_date"], state["reason"]
+            )
+            pending.pop(user_id, None)
+            send(vk, peer_id, f"✅ Заявка на неактив №{request_id} отправлена модерации. Ожидай решения.", main_menu(role))
+            admins = [row for row in get_users() if row["role"] in ("owner", "senior", "junior")]
+            message = (
+                f"📩 Заявка на неактив №{request_id}\n\n"
+                f"👤 Заявитель: {display_name(get_user(user_id) or {'vk_id': user_id, 'nickname': ''})} (VK ID {user_id})\n"
+                f"🎮 Никнейм: {state['nickname']}\n"
+                f"🔗 VK ID: {state['vk_id']}\n"
+                f"📅 Период: {state['start_date']} — {state['end_date']}\n"
+                f"📝 Причина: {state['reason']}"
+            )
+            for admin in admins:
+                try:
+                    send(vk, int(admin["vk_id"]), message, inactive_moderation_keyboard(request_id))
+                except Exception:
+                    logger.exception("Could not notify moderator VK ID %s", admin["vk_id"])
+            return
+
+    elif state.get("task") == "inactive_reject_reason":
+        reason = value.strip()
+        if not reason or len(reason) > 1000:
+            send(vk, peer_id, "Причина отказа должна содержать от 1 до 1000 символов.", back_keyboard())
+            return
+        request_id = state["request_id"]
+        request = get_inactive_request(request_id)
+        if not request or request["status"] != "reviewing" or request["reviewed_by"] != user_id:
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Заявка уже обработана или недоступна.", main_menu(role))
+            return
+        if not finish_inactive_request(request_id, "rejected", user_id, reason):
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Не удалось сохранить отказ. Возможно, заявка уже обработана.", main_menu(role))
+            return
+        pending.pop(user_id, None)
+        applicant = get_user(int(request["applicant_id"]))
+        try:
+            send(vk, int(request["applicant_id"]),
+                 f"❌ Неактив №{request_id} отказан.\nПричина: {reason}",
+                 main_menu(applicant["role"]) if applicant else None)
+        except Exception:
+            logger.exception("Could not notify applicant about rejected inactive request %s", request_id)
+        send(vk, peer_id, f"Отказ по заявке №{request_id} сохранён.", admin_panel_keyboard(role))
+        return
 
     elif state["step"] == "nickname":
         nickname = value.strip()
@@ -1070,6 +1253,92 @@ def handle_message(vk, message):
         send(vk, peer_id, "⚙️ Админ-панель:", admin_panel_keyboard(role))
         return
 
+    if action == "inactive_menu":
+        requests = get_user_inactive_requests(user_id)
+        if requests:
+            status_names = {
+                "pending": "⏳ На рассмотрении",
+                "reviewing": "⏳ Рассматривается",
+                "approved": "✅ Одобрена",
+                "rejected": "❌ Отказана",
+            }
+            lines = []
+            for item in requests:
+                line = (
+                    f"№{item['id']} — {status_names.get(item['status'], item['status'])}\n"
+                    f"📅 {item['start_date']} — {item['end_date']}"
+                )
+                if item["status"] == "rejected" and item.get("rejection_reason"):
+                    line += f"\nПричина отказа: {item['rejection_reason']}"
+                lines.append(line)
+            summary = "ТВОИ ЗАЯВКИ НА НЕАКТИВЫ\n\n" + "\n\n".join(lines)
+        else:
+            summary = "У тебя пока нет заявок на неактив."
+        kb = VkKeyboard(one_time=False)
+        add_button(kb, "➕ Подать заявку", "inactive_new", VkKeyboardColor.POSITIVE)
+        kb.add_line()
+        add_button(kb, "⬅️ В главное меню", "menu")
+        send(vk, peer_id, summary, kb.get_keyboard())
+        return
+
+    if action == "inactive_new":
+        pending[user_id] = {"task": "inactive_request", "step": "nickname"}
+        send(vk, peer_id, "Заполним заявку на неактив.\n\nУкажи свой игровой никнейм:", back_keyboard())
+        return
+
+    if action in ("inactive_approve", "inactive_reject"):
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав для рассмотрения заявок.", main_menu(role))
+            return
+        payload = message.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, TypeError):
+                payload = {}
+        request_id = payload.get("request_id") if isinstance(payload, dict) else None
+        if not isinstance(request_id, int):
+            send(vk, peer_id, "Не удалось определить номер заявки.", main_menu(role))
+            return
+        request = get_inactive_request(request_id)
+        if not request or request["status"] != "pending":
+            send(vk, peer_id, "Эта заявка уже обработана или не найдена.", main_menu(role))
+            return
+        if not claim_inactive_request(request_id, user_id):
+            send(vk, peer_id, "Эту заявку уже рассматривает другой модератор.", main_menu(role))
+            return
+        if action == "inactive_reject":
+            pending[user_id] = {"task": "inactive_reject_reason", "step": "reason", "request_id": request_id}
+            send(vk, peer_id, f"Укажи причину отказа по заявке №{request_id}:", back_keyboard())
+            return
+
+        ok, error, result = sheets_request({
+            "action": "set_inactive",
+            "user_id": request["vk_id"],
+            "start_date": request["start_date"],
+            "end_date": request["end_date"],
+        })
+        if not ok:
+            with database() as db:
+                db.execute("""
+                    UPDATE inactive_requests SET status='pending', reviewed_by=NULL
+                    WHERE id=? AND status='reviewing' AND reviewed_by=?
+                """, (request_id, user_id))
+            send(vk, peer_id, f"Не удалось записать неактив в Google Таблицу. Заявка возвращена на рассмотрение.\nПричина: {error}", admin_panel_keyboard(role))
+            return
+        if not finish_inactive_request(request_id, "approved", user_id):
+            send(vk, peer_id, "Не удалось зафиксировать одобрение в базе. Проверь Google Таблицу вручную.", admin_panel_keyboard(role))
+            return
+        applicant = get_user(int(request["applicant_id"]))
+        try:
+            send(vk, int(request["applicant_id"]),
+                 f"✅ Неактив №{request_id} одобрен.\nПериод: {request['start_date']} — {request['end_date']}",
+                 main_menu(applicant["role"]) if applicant else None)
+        except Exception:
+            logger.exception("Could not notify applicant about approved inactive request %s", request_id)
+        send(vk, peer_id, f"Заявка №{request_id} одобрена, столбец S обновлён.", admin_panel_keyboard(role))
+        return
+
     if action == "my_stats":
         stats = get_user(user_id)
         can_spin, seconds_left = can_spin_roulette(stats)
@@ -1192,8 +1461,6 @@ def handle_message(vk, message):
         "remove_warning",
         "give_reprimand",
         "remove_reprimand",
-        "give_inactive",
-        "remove_inactive",
     )
 
     if action in moderation_actions:
@@ -1206,8 +1473,6 @@ def handle_message(vk, message):
             "remove_warning": "Отправь VK ID участника, у которого нужно снять предупреждение:",
             "give_reprimand": "Отправь VK ID участника, которому нужно выдать выговор:",
             "remove_reprimand": "Отправь VK ID участника, у которого нужно снять выговор:",
-            "give_inactive": "Отправь VK ID участника, которому нужно выдать неактив:",
-            "remove_inactive": "Отправь VK ID участника, у которого нужно снять неактив:",
         }
 
         ask(
