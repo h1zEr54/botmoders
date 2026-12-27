@@ -1332,6 +1332,35 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         target_id = state["target_id"]
+        target = get_user(target_id)
+        if not target:
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
+            return
+
+        current_rank = (target.get("mod_rank") or "").strip()
+        current_index = MOD_RANKS.index(current_rank) if current_rank in MOD_RANKS else -1
+        new_index = MOD_RANKS.index(rank)
+
+        if state.get("task") == "promote_user":
+            if new_index <= current_index:
+                send(
+                    vk, peer_id,
+                    f"❌ Нельзя повысить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\\n"
+                    "Кнопка «Повышение» разрешает выбрать только должность выше текущей.",
+                    rank_selection_keyboard()
+                )
+                return
+        elif state.get("task") == "demote_user":
+            if current_index < 0 or new_index >= current_index:
+                send(
+                    vk, peer_id,
+                    f"❌ Нельзя понизить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\\n"
+                    "Кнопка «Понижение» разрешает выбрать только должность ниже текущей.",
+                    rank_selection_keyboard()
+                )
+                return
+
         promoted, promotion_error = promote_user(target_id, rank)
         if promoted:
             pending.pop(user_id, None)
