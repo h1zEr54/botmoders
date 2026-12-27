@@ -123,6 +123,23 @@ def init_database():
         """)
 
         db.execute("""
+            CREATE TABLE IF NOT EXISTS onboarding_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                applicant_id INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewed_by INTEGER,
+                rejection_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at TIMESTAMP
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_onboarding_requests_status
+            ON onboarding_requests(status, id)
+        """)
+
+        db.execute("""
             CREATE TABLE IF NOT EXISTS inactive_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 applicant_id INTEGER NOT NULL,
@@ -332,6 +349,56 @@ def inactive_moderation_keyboard(request_id):
                   payload={"action": "inactive_approve", "request_id": request_id})
     kb.add_button("❌ Отказать", color=VkKeyboardColor.NEGATIVE,
                   payload={"action": "inactive_reject", "request_id": request_id})
+    return kb.get_keyboard()
+
+
+def create_onboarding_request(applicant_id, data):
+    with database() as db:
+        cursor = db.execute(
+            "INSERT INTO onboarding_requests (applicant_id, data) VALUES (?, ?)",
+            (applicant_id, json.dumps(data, ensure_ascii=False))
+        )
+        return cursor.lastrowid
+
+
+def get_onboarding_request(request_id):
+    with database() as db:
+        row = db.execute(
+            "SELECT * FROM onboarding_requests WHERE id = ?", (request_id,)
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["data"] = json.loads(item["data"])
+        return item
+
+
+def claim_onboarding_request(request_id, reviewer_id):
+    with database() as db:
+        cur = db.execute("""
+            UPDATE onboarding_requests
+            SET status='reviewing', reviewed_by=?
+            WHERE id=? AND status='pending'
+        """, (reviewer_id, request_id))
+        return cur.rowcount == 1
+
+
+def finish_onboarding_request(request_id, status, reviewer_id, reason=None):
+    with database() as db:
+        cur = db.execute("""
+            UPDATE onboarding_requests
+            SET status=?, reviewed_by=?, rejection_reason=?, reviewed_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='reviewing' AND reviewed_by=?
+        """, (status, reviewer_id, reason, request_id, reviewer_id))
+        return cur.rowcount == 1
+
+
+def onboarding_moderation_keyboard(request_id):
+    kb = VkKeyboard(one_time=False, inline=True)
+    kb.add_button("✅ Одобрить", color=VkKeyboardColor.POSITIVE,
+                  payload={"action": "onboarding_approve", "request_id": request_id})
+    kb.add_button("❌ Отказать", color=VkKeyboardColor.NEGATIVE,
+                  payload={"action": "onboarding_reject", "request_id": request_id})
     return kb.get_keyboard()
 
 
@@ -1083,6 +1150,32 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                     logger.exception("Could not notify moderator VK ID %s", admin["vk_id"])
             return
 
+    elif state.get("task") == "onboarding_reject_reason":
+        reason = value.strip()
+        if not reason or len(reason) > 1000:
+            send(vk, peer_id, "Причина отказа должна содержать от 1 до 1000 символов.", back_keyboard())
+            return
+        request_id = state["request_id"]
+        request = get_onboarding_request(request_id)
+        if not request or request["status"] != "reviewing" or request["reviewed_by"] != user_id:
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Анкета уже обработана или недоступна.", main_menu(role))
+            return
+        if not finish_onboarding_request(request_id, "rejected", user_id, reason):
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Не удалось сохранить отказ. Возможно, анкета уже обработана.", main_menu(role))
+            return
+        save_onboarding(int(request["applicant_id"]), {}, False)
+        pending.pop(user_id, None)
+        try:
+            send(vk, int(request["applicant_id"]),
+                 f"❌ Анкета №{request_id} отклонена.\\nПричина: {reason}\\n"
+                 "Свяжись с администрацией, чтобы исправить данные и отправить анкету повторно.")
+        except Exception:
+            logger.exception("Could not notify applicant about rejected onboarding %s", request_id)
+        send(vk, peer_id, f"Отказ по анкете №{request_id} сохранён.", admin_panel_keyboard(role))
+        return
+
     elif state.get("task") == "inactive_reject_reason":
         reason = value.strip()
         if not reason or len(reason) > 1000:
@@ -1160,19 +1253,39 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 return
             state["age"] = int(value)
             state["appointment_date"] = datetime.now().strftime("%d.%m.%Y")
-            ok, error, result = register_in_google_sheet(state["vk_id"], state)
-            if not ok:
-                save_onboarding(state["vk_id"], state, False)
-                pending.pop(user_id, None)
-                send(vk, peer_id, "Не удалось сохранить анкету в таблицу. Данные сохранены в боте — отправь любое сообщение, чтобы попробовать снова.\nПричина: " + str(error), main_menu(role))
-                return
-            save_onboarding(state["vk_id"], state, True)
+
+            # Do not write to the roster until a moderator approves the form.
+            request_id = create_onboarding_request(user_id, state)
+            save_onboarding(user_id, state, False)
             pending.pop(user_id, None)
-            user = get_user(user_id)
-            if user:
-                with database() as db:
-                    db.execute("UPDATE users SET nickname=? WHERE vk_id=?", (state["nickname"], user_id))
-            send(vk, peer_id, "✅ Анкета успешно сохранена! Добро пожаловать.", main_menu(role))
+
+            vk_link = f"https://vk.com/id{user_id}"
+            message = (
+                f"📩 Новая анкета на добавление в состав №{request_id}\\n\\n"
+                f"👤 Отправитель: {vk_link} (VK ID: {user_id})\\n"
+                f"🎮 Игровой ник: {state.get('nickname') or 'Не указан'}\\n"
+                f"📧 Email: {state.get('email') or 'Не указан'}\\n"
+                f"🕒 Часовой пояс: {state.get('timezone') or 'Не указан'}\\n"
+                f"💬 Telegram: {state.get('telegram') or 'Не указан'}\\n"
+                f"🆔 Telegram ID: {state.get('telegram_id') or 'Не указан'}\\n"
+                f"🌐 Форум: {state.get('forum') or 'Не указан'}\\n"
+                f"🎧 Discord: {state.get('discord') or 'Не указан'}\\n"
+                f"🆔 Discord ID: {state.get('discord_id') or 'Не указан'}\\n"
+                f"🎂 Возраст: {state.get('age')}"
+            )
+            admins = [row for row in get_users()
+                      if row["role"] in ("owner", "senior", "junior")]
+            for admin in admins:
+                try:
+                    send(vk, int(admin["vk_id"]), message,
+                         onboarding_moderation_keyboard(request_id))
+                except Exception:
+                    logger.exception("Could not notify admin VK ID %s about onboarding", admin["vk_id"])
+
+            send(vk, peer_id,
+                 f"✅ Анкета №{request_id} отправлена модерации.\\n"
+                 "После проверки ты получишь уведомление о решении.",
+                 main_menu(role))
             return
 
         next_steps = {
@@ -1420,6 +1533,71 @@ def handle_message(vk, message):
         except Exception:
             logger.exception("Could not notify applicant about approved inactive request %s", request_id)
         send(vk, peer_id, f"Заявка №{request_id} одобрена, столбец S обновлён.", admin_panel_keyboard(role))
+        return
+
+    if action in ("onboarding_approve", "onboarding_reject"):
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав для рассмотрения анкет.", main_menu(role))
+            return
+        payload = message.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, TypeError):
+                payload = {}
+        request_id = payload.get("request_id") if isinstance(payload, dict) else None
+        if not isinstance(request_id, int):
+            send(vk, peer_id, "Не удалось определить номер анкеты.", main_menu(role))
+            return
+        request = get_onboarding_request(request_id)
+        if not request or request["status"] != "pending":
+            send(vk, peer_id, "Эта анкета уже обработана или не найдена.", main_menu(role))
+            return
+        if not claim_onboarding_request(request_id, user_id):
+            send(vk, peer_id, "Эту анкету уже рассматривает другой модератор.", main_menu(role))
+            return
+        if action == "onboarding_reject":
+            pending[user_id] = {
+                "task": "onboarding_reject_reason",
+                "step": "reason",
+                "request_id": request_id
+            }
+            send(vk, peer_id, f"Укажи причину отказа по анкете №{request_id}:", back_keyboard())
+            return
+
+        applicant_id = int(request["applicant_id"])
+        ok, error, result = register_in_google_sheet(applicant_id, request["data"])
+        if not ok:
+            with database() as db:
+                db.execute("""
+                    UPDATE onboarding_requests SET status='pending', reviewed_by=NULL
+                    WHERE id=? AND status='reviewing' AND reviewed_by=?
+                """, (request_id, user_id))
+            send(vk, peer_id,
+                 f"Не удалось добавить пользователя в Google Таблицу. Анкета возвращена на рассмотрение.\\nПричина: {error}",
+                 admin_panel_keyboard(role))
+            return
+        if not finish_onboarding_request(request_id, "approved", user_id):
+            send(vk, peer_id,
+                 "Таблица обновлена, но не удалось зафиксировать решение в базе. Проверь строку пользователя вручную.",
+                 admin_panel_keyboard(role))
+            return
+        save_onboarding(applicant_id, request["data"], True)
+        with database() as db:
+            db.execute(
+                "UPDATE users SET nickname=? WHERE vk_id=?",
+                (request["data"].get("nickname", ""), applicant_id)
+            )
+        try:
+            applicant = get_user(applicant_id)
+            send(vk, applicant_id,
+                 f"✅ Твоя анкета №{request_id} одобрена! Доступ к работе открыт.",
+                 main_menu(applicant["role"]) if applicant else None)
+        except Exception:
+            logger.exception("Could not notify applicant about approved onboarding %s", request_id)
+        send(vk, peer_id,
+             f"✅ Анкета №{request_id} одобрена. Пользователь добавлен в Google Таблицу.",
+             admin_panel_keyboard(role))
         return
 
     if action == "my_stats":
