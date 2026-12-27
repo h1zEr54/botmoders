@@ -1346,7 +1346,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             if new_index <= current_index:
                 send(
                     vk, peer_id,
-                    f"❌ Нельзя повысить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\\n"
+                    f"❌ Нельзя повысить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\n"
                     "Кнопка «Повышение» разрешает выбрать только должность выше текущей.",
                     rank_selection_keyboard()
                 )
@@ -1355,7 +1355,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             if current_index < 0 or new_index >= current_index:
                 send(
                     vk, peer_id,
-                    f"❌ Нельзя понизить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\\n"
+                    f"❌ Нельзя понизить пользователя с должности «{current_rank or 'Участник'}» на «{rank}».\n"
                     "Кнопка «Понижение» разрешает выбрать только должность ниже текущей.",
                     rank_selection_keyboard()
                 )
