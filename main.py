@@ -933,28 +933,28 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 )
                 if isinstance(result, dict):
                     answer = (
-                        f"Готово!\\n"
-                        f"Участник: {display_name(target)}\\n"
-                        f"Предупреждений: {result['warnings']}\\n"
+                        f"Готово!\n"
+                        f"Участник: {display_name(target)}\n"
+                        f"Предупреждений: {result['warnings']}\n"
                         f"Выговоров: {result['reprimands']}"
                     )
                     if result["converted"]:
                         answer += (
-                            f"\\n\\n🔄 Автоматически преобразовано: "
+                            f"\n\n🔄 Автоматически преобразовано: "
                             f"{result['converted']} предупреждение(й) "
                             "в выговор(ы)."
                         )
                 else:
                     answer = (
-                        f"Готово!\\n"
-                        f"Участник: {display_name(target)}\\n"
+                        f"Готово!\n"
+                        f"Участник: {display_name(target)}\n"
                         f"{STAT_NAMES[column].capitalize()}: {result}"
                     )
                 if not synced:
                     answer += (
-                        "\\n\\n⚠️ В боте статистика изменена, "
+                        "\n\n⚠️ В боте статистика изменена, "
                         "но Google Таблицы не обновились."
-                        f"\\nПричина: {sync_error}"
+                        f"\nПричина: {sync_error}"
                     )
             send(vk, peer_id, answer, main_menu(role))
             return
