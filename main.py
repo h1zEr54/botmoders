@@ -966,7 +966,7 @@ def parse_vk_id(value):
         return user_id if user_id > 0 else None
 
     match = re.fullmatch(
-        r"(?:https?://)?(?:www\\.|m\\.)?vk\\.com/id(\\d+)/?(?:\\?.*)?",
+        r"(?:https?://)?(?:www\.|m\.)?vk\.com/id(\d+)/?(?:\?.*)?",
         text,
         re.IGNORECASE
     )
