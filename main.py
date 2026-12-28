@@ -648,141 +648,6 @@ def format_date(date_str):
 
 
 # ============================================================
-# ROULETTE LOGIC
-# ============================================================
-
-ROULETTE_PRIZES = [
-    {"id": "immunity_warning", "text": "Иммунитет от предупреждения", "weight": 20},
-    {"id": "immunity_reprimand", "text": "Иммунитет от выговора", "weight": 10},
-    {"id": "remove_warning", "text": "Снятие предупреждения", "weight": 20},
-    {"id": "remove_reprimand", "text": "Снятие выговора", "weight": 10},
-    {"id": "day_off_3", "text": "Выходной на 3 дня", "weight": 15},
-    {"id": "day_off_1", "text": "Выходной на 1 день", "weight": 25},
-]
-
-ROULETTE_COOLDOWN_DAYS = 30
-
-
-def can_spin_roulette(user):
-    if not user.get("last_roulette"):
-        return True, 0
-
-    last_spin = datetime.strptime(user["last_roulette"], "%Y-%m-%d %H:%M:%S")
-    next_spin = last_spin + timedelta(days=ROULETTE_COOLDOWN_DAYS)
-    now = datetime.now()
-
-    if now >= next_spin:
-        return True, 0
-
-    delta = next_spin - now
-    return False, int(delta.total_seconds())
-
-
-def spin_roulette(vk_id):
-    user = get_user(vk_id)
-    if not user:
-        return None
-
-    can_spin, _ = can_spin_roulette(user)
-    if not can_spin:
-        return None
-
-    won_prizes = set(json.loads(user.get("won_prizes") or "[]"))
-    available_prizes = [p for p in ROULETTE_PRIZES if p["id"] not in won_prizes]
-
-    if not available_prizes:
-        return "all_won"
-
-    total_weight = sum(p["weight"] for p in available_prizes)
-    r = random.randint(1, total_weight)
-    current = 0
-    prize = None
-    for p in available_prizes:
-        current += p["weight"]
-        if r <= current:
-            prize = p
-            break
-
-    if not prize:
-        return None
-
-    with database() as db:
-        if prize["id"] in ("immunity_warning", "immunity_reprimand"):
-            immunities = json.loads(user.get("immunities") or "{}")
-            immunities[prize["id"]] = immunities.get(prize["id"], 0) + 1
-            won_prizes.add(prize["id"])
-            db.execute(
-                "UPDATE users SET last_roulette = ?, immunities = ?, won_prizes = ? WHERE vk_id = ?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(immunities), json.dumps(list(won_prizes)), vk_id)
-            )
-        elif prize["id"] == "remove_warning":
-            won_prizes.add(prize["id"])
-            db.execute(
-                "UPDATE users SET last_roulette = ?, warnings = MAX(0, warnings - 1), won_prizes = ? WHERE vk_id = ?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
-            )
-        elif prize["id"] == "remove_reprimand":
-            won_prizes.add(prize["id"])
-            db.execute(
-                "UPDATE users SET last_roulette = ?, reprimands = MAX(0, reprimands - 1), won_prizes = ? WHERE vk_id = ?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
-            )
-        else:
-            won_prizes.add(prize["id"])
-            db.execute(
-                "UPDATE users SET last_roulette = ?, won_prizes = ? WHERE vk_id = ?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(list(won_prizes)), vk_id)
-            )
-
-    return prize["text"]
-
-
-def format_time_left(seconds):
-    if seconds <= 0:
-        return "Доступно сейчас"
-    days = seconds // 86400
-    hours = (seconds % 86400) // 3600
-    minutes = (seconds % 3600) // 60
-
-    parts = []
-    if days > 0:
-        parts.append(f"{days} дн.")
-    if hours > 0:
-        parts.append(f"{hours} ч.")
-    if minutes > 0:
-        parts.append(f"{minutes} мин.")
-
-    return " ".join(parts) if parts else "меньше минуты"
-
-
-# ============================================================
-# DAYS ON POST
-# ============================================================
-
-def days_on_post(user):
-    if not user.get("appointed_at"):
-        return 0
-    try:
-        appointed = datetime.strptime(user["appointed_at"], "%Y-%m-%d %H:%M:%S")
-        return (datetime.now() - appointed).days
-    except (ValueError, TypeError):
-        return 0
-
-
-# ============================================================
-# ROULETTE ADMIN ACTION
-# ============================================================
-
-def grant_roulette(vk_id):
-    with database() as db:
-        db.execute(
-            "UPDATE users SET last_roulette = NULL WHERE vk_id = ?",
-            (vk_id,)
-        )
-        return db.total_changes > 0
-
-
-# ============================================================
 # PROMOTION LOGIC
 # ============================================================
 
@@ -842,7 +707,6 @@ def main_menu(role):
         kb.add_line()
 
     add_button(kb, "📊 Моя статистика", "my_stats")
-    add_button(kb, "🎰 Рулетка", "roulette", VkKeyboardColor.POSITIVE)
 
     if role == "member":
         kb.add_line()
@@ -873,10 +737,6 @@ def admin_panel_keyboard(role):
     add_button(kb, "✏️ Изменить никнейм", "rename_nickname")
     kb.add_line()
     add_button(kb, "📢 Объявление", "announcement")
-
-    if role in ("owner", "senior", "junior"):
-        kb.add_line()
-        add_button(kb, "🎰 Выдать рулетку", "grant_roulette", VkKeyboardColor.POSITIVE)
 
     if role == "junior":
         kb.add_line()
@@ -1142,21 +1002,6 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                         f"\nПричина: {sync_error}"
                     )
             send(vk, peer_id, answer, main_menu(role))
-            return
-
-        if task == "grant_roulette":
-            if grant_roulette(target_id):
-                pending.pop(user_id, None)
-                send(
-                    vk, peer_id,
-                    f"✅ Рулетка выдана!\n\n"
-                    f"👤 Участник: {display_name(target)}\n"
-                    f"🎰 Теперь он может крутить рулетку прямо сейчас.",
-                    main_menu(role)
-                )
-            else:
-                pending.pop(user_id, None)
-                send(vk, peer_id, "Ошибка при выдаче рулетки. Попробуй позже.", main_menu(role))
             return
 
         if task in ("promote_user", "demote_user"):
@@ -1876,36 +1721,6 @@ def handle_message(vk, message):
         )
         return
 
-    if action == "roulette":
-        can_spin, seconds_left = can_spin_roulette(user)
-        if not can_spin:
-            send(
-                vk, peer_id,
-                f"🎰 Рулетка пока недоступна.\n"
-                f"Следующая попытка через: {format_time_left(seconds_left)}",
-                main_menu(role)
-            )
-            return
-
-        prize = spin_roulette(user_id)
-        if prize == "all_won":
-            send(
-                vk, peer_id,
-                "🎉 Ты уже выиграл все возможные призы! Жди следующих обновлений.",
-                main_menu(role)
-            )
-        elif prize:
-            send(
-                vk, peer_id,
-                f"🎉 Ты крутанул рулетку и выиграл:\n\n"
-                f"🏆 {prize}\n\n"
-                f"Следующая попытка будет доступна через 30 дней.",
-                main_menu(role)
-            )
-        else:
-            send(vk, peer_id, "Ошибка при вращении рулетки. Попробуй позже.", main_menu(role))
-        return
-
     if action == "my_status":
         send(
             vk,
@@ -2001,18 +1816,6 @@ def handle_message(vk, message):
             vk, peer_id, user_id,
             {"task": action, "step": "target_id"},
             prompt
-        )
-        return
-
-    if action == "grant_roulette":
-        if role not in ("owner", "senior", "junior"):
-            send(vk, peer_id, "Недостаточно прав.", main_menu(role))
-            return
-
-        ask(
-            vk, peer_id, user_id,
-            {"task": "grant_roulette", "step": "target_id"},
-            "Отправь VK ID или ссылку на профиль участника, которому нужно выдать рулетку:"
         )
         return
 
