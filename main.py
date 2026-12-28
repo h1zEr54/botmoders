@@ -956,6 +956,27 @@ def ask(vk, peer_id, user_id, state, prompt):
     send(vk, peer_id, prompt, back_keyboard())
 
 
+def parse_vk_id(value):
+    """Accept a numeric VK ID or a direct vk.com/id123 profile link."""
+    import re
+    text = str(value or "").strip()
+
+    if text.isdigit():
+        user_id = int(text)
+        return user_id if user_id > 0 else None
+
+    match = re.fullmatch(
+        r"(?:https?://)?(?:www\\.|m\\.)?vk\\.com/id(\\d+)/?(?:\\?.*)?",
+        text,
+        re.IGNORECASE
+    )
+    if not match:
+        return None
+
+    user_id = int(match.group(1))
+    return user_id if user_id > 0 else None
+
+
 # ============================================================
 # PENDING USER INPUT
 # ============================================================
@@ -965,11 +986,15 @@ pending = {}
 
 def finish_pending(vk, peer_id, user_id, role, state, value):
     if state["step"] == "target_id":
-        if not value.isdigit():
-            send(vk, peer_id, "Введи числовой VK ID.", back_keyboard())
+        target_id = parse_vk_id(value)
+        if target_id is None:
+            send(
+                vk, peer_id,
+                "Не удалось распознать VK ID. Отправь число или ссылку вида https://vk.com/id745738637.",
+                back_keyboard()
+            )
             return
 
-        target_id = int(value)
         if target_id <= 0 or (target_id == user_id and role != "owner"):
             pending.pop(user_id, None)
             send(vk, peer_id, "Этот VK ID нельзя использовать.", main_menu(role))
@@ -1131,15 +1156,15 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             return
 
         if step == "vk_id":
-            import re
-            match = re.search(r"(?:vk\.com/)?(?:id)?(\d+)", cleaned, re.IGNORECASE)
-            if not match:
-                send(vk, peer_id, "Не удалось распознать VK ID. Отправь число или ссылку вида vk.com/id123.", back_keyboard())
+            parsed_vk_id = parse_vk_id(cleaned)
+            if parsed_vk_id is None:
+                send(
+                    vk, peer_id,
+                    "Не удалось распознать VK ID. Отправь число или ссылку вида https://vk.com/id745738637.",
+                    back_keyboard()
+                )
                 return
-            state["vk_id"] = int(match.group(1))
-            if state["vk_id"] <= 0:
-                send(vk, peer_id, "VK ID должен быть положительным числом.", back_keyboard())
-                return
+            state["vk_id"] = parsed_vk_id
             state["step"] = "start_date"
             pending[user_id] = state
             send(vk, peer_id, "Укажи дату начала неактива в формате ДД.ММ.ГГГГ:", back_keyboard())
@@ -1884,7 +1909,7 @@ def handle_message(vk, message):
         ask(
             vk, peer_id, user_id,
             {"task": action, "step": "target_id"},
-            "Отправь числовой VK ID пользователя:"
+            "Отправь VK ID пользователя или ссылку на профиль (например, https://vk.com/id745738637):"
         )
         return
 
@@ -1901,10 +1926,10 @@ def handle_message(vk, message):
             return
 
         prompts = {
-            "give_warning": "Отправь VK ID участника, которому нужно выдать предупреждение:",
-            "remove_warning": "Отправь VK ID участника, у которого нужно снять предупреждение:",
-            "give_reprimand": "Отправь VK ID участника, которому нужно выдать выговор:",
-            "remove_reprimand": "Отправь VK ID участника, у которого нужно снять выговор:",
+            "give_warning": "Отправь VK ID или ссылку на профиль участника, которому нужно выдать предупреждение:",
+            "remove_warning": "Отправь VK ID или ссылку на профиль участника, у которого нужно снять предупреждение:",
+            "give_reprimand": "Отправь VK ID или ссылку на профиль участника, которому нужно выдать выговор:",
+            "remove_reprimand": "Отправь VK ID или ссылку на профиль участника, у которого нужно снять выговор:",
         }
 
         ask(
@@ -1920,9 +1945,9 @@ def handle_message(vk, message):
             return
 
         prompt = (
-            "Отправь VK ID участника, которого нужно повысить:"
+            "Отправь VK ID или ссылку на профиль участника, которого нужно повысить:"
             if action == "promote_user"
-            else "Отправь VK ID участника, которого нужно понизить:"
+            else "Отправь VK ID или ссылку на профиль участника, которого нужно понизить:"
         )
         ask(
             vk, peer_id, user_id,
@@ -1939,7 +1964,7 @@ def handle_message(vk, message):
         ask(
             vk, peer_id, user_id,
             {"task": "grant_roulette", "step": "target_id"},
-            "Отправь VK ID участника, которому нужно выдать рулетку:"
+            "Отправь VK ID или ссылку на профиль участника, которому нужно выдать рулетку:"
         )
         return
 
@@ -1950,7 +1975,7 @@ def handle_message(vk, message):
         ask(
             vk, peer_id, user_id,
             {"task": "rename_nickname", "step": "target_id"},
-            "Отправь VK ID пользователя, которому нужно изменить никнейм:"
+            "Отправь VK ID или ссылку на профиль пользователя, которому нужно изменить никнейм:"
         )
         return
 
@@ -1962,7 +1987,7 @@ def handle_message(vk, message):
         ask(
             vk, peer_id, user_id,
             {"task": "remove_user", "step": "target_id"},
-            "Отправь VK ID пользователя, которого нужно удалить:"
+            "Отправь VK ID или ссылку на профиль пользователя, которого нужно удалить:"
         )
         return
 
