@@ -1414,9 +1414,19 @@ def handle_message(vk, message):
 
     role = user["role"]
 
-    # First-time roster registration. Progress is persisted in SQLite.
+    # Regular members are not moderators and must never be sent through
+    # the moderator onboarding form. Clear any stale onboarding state too.
+    if role == "member":
+        current_state = pending.get(user_id)
+        if current_state and current_state.get("task") == "onboarding":
+            pending.pop(user_id, None)
+        onboarding_record = get_onboarding(user_id)
+        if not onboarding_record or not onboarding_record["completed"]:
+            save_onboarding(user_id, {}, True)
+
+    # First-time roster registration is only for the moderator team.
     onboarding = get_onboarding(user_id)
-    if not onboarding or not onboarding["completed"]:
+    if role in ("owner", "senior", "junior") and (not onboarding or not onboarding["completed"]):
         if user_id not in pending:
             if onboarding and onboarding["state"]:
                 saved_state = onboarding["state"]
