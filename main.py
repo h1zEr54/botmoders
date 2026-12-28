@@ -874,6 +874,14 @@ def back_keyboard():
     add_button(kb, "⬅️ Назад", "admin_panel")
     return kb.get_keyboard()
 
+
+def onboarding_back_keyboard():
+    """Back button for a regular user's onboarding form."""
+    kb = VkKeyboard(one_time=False)
+    add_button(kb, "⬅️ Назад", "onboarding_back")
+    return kb.get_keyboard()
+
+
 def rank_selection_keyboard():
     kb = VkKeyboard(one_time=False)
     for index, rank in enumerate(MOD_RANKS):
@@ -1301,16 +1309,16 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         field = current
         cleaned = value.strip()
         if not cleaned or len(cleaned) > 250:
-            send(vk, peer_id, "Ответ не должен быть пустым или слишком длинным. Попробуй ещё раз.", back_keyboard())
+            send(vk, peer_id, "Ответ не должен быть пустым или слишком длинным. Попробуй ещё раз.", onboarding_back_keyboard())
             return
         if field == "email" and ("@" not in cleaned or "." not in cleaned.split("@")[-1]):
-            send(vk, peer_id, "Похоже, адрес электронной почты указан неверно. Попробуй ещё раз.")
+            send(vk, peer_id, "Похоже, адрес электронной почты указан неверно. Попробуй ещё раз.", onboarding_back_keyboard())
             return
         if field == "forum" and not cleaned.lower().startswith(("https://", "http://")):
-            send(vk, peer_id, "Нужна полная ссылка, начинающаяся с https:// или http://.")
+            send(vk, peer_id, "Нужна полная ссылка, начинающаяся с https:// или http://.", onboarding_back_keyboard())
             return
         if field in ("telegram_id", "discord_id") and not cleaned.isdigit():
-            send(vk, peer_id, "ID должен содержать только цифры.")
+            send(vk, peer_id, "ID должен содержать только цифры.", onboarding_back_keyboard())
             return
         if field == "timezone":
             if not cleaned.upper().startswith("MSK"):
@@ -1322,7 +1330,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         state["step"] = next_step
         save_onboarding(state["vk_id"], state, False)
         pending[user_id] = state
-        send(vk, peer_id, prompt, back_keyboard())
+        send(vk, peer_id, prompt, onboarding_back_keyboard())
         return
 
     elif state["step"] == "choose_rank":
@@ -1430,7 +1438,7 @@ def handle_message(vk, message):
                     "discord_id": "Укажи Discord ID:",
                     "age": "Укажи возраст числом:",
                 }
-                send(vk, peer_id, "Продолжим заполнение анкеты.\n" + prompt_by_step.get(state.get("step"), "Введи никнейм:"), back_keyboard())
+                send(vk, peer_id, "Продолжим заполнение анкеты.\n" + prompt_by_step.get(state.get("step"), "Введи никнейм:"), onboarding_back_keyboard())
                 return
             exists, error = sheets_user_exists(user_id)
             if exists is None:
@@ -1442,8 +1450,43 @@ def handle_message(vk, message):
                 state = {"task": "onboarding", "vk_id": user_id, "step": "nickname"}
                 save_onboarding(user_id, state, False)
                 pending[user_id] = state
-                send(vk, peer_id, "Привет! Перед началом работы заполни короткую анкету модератора.\n\nВведи никнейм:", back_keyboard())
+                send(vk, peer_id, "Привет! Перед началом работы заполни короткую анкету модератора.\n\nВведи никнейм:", onboarding_back_keyboard())
                 return
+
+    if action == "onboarding_back" and user_id in pending:
+        state = pending[user_id]
+        if state.get("task") == "onboarding":
+            current = state.get("step", "nickname")
+            previous_steps = {
+                "email": "nickname",
+                "timezone": "email",
+                "telegram": "timezone",
+                "telegram_id": "telegram",
+                "forum": "telegram_id",
+                "discord": "forum",
+                "discord_id": "discord",
+                "age": "discord_id",
+            }
+            prompts = {
+                "nickname": "Введи никнейм:",
+                "email": "Введи адрес электронной почты:",
+                "timezone": "Укажи часовой пояс (например, +4):",
+                "telegram": "Укажи Telegram username:",
+                "telegram_id": "Укажи Telegram ID:",
+                "forum": "Отправь ссылку на профиль форума:",
+                "discord": "Укажи Discord username:",
+                "discord_id": "Укажи Discord ID:",
+                "age": "Укажи возраст числом:",
+            }
+            previous = previous_steps.get(current, "nickname")
+            state.pop(current, None)
+            state["step"] = previous
+            pending[user_id] = state
+            save_onboarding(user_id, state, False)
+            send(vk, peer_id,
+                 "Вернулись к предыдущему шагу анкеты.\n" + prompts[previous],
+                 onboarding_back_keyboard())
+            return
 
     if action == "select_rank" and user_id in pending:
         payload = message.get("payload")
