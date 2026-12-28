@@ -874,7 +874,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             try:
                 vk.messages.send(
                     user_id=recipient_id,
-                    message="📢 ОБЪЯВЛЕНИЕ\\n\\n" + announcement,
+                    message="📢 ОБЪЯВЛЕНИЕ\n\n" + announcement,
                     random_id=0
                 )
                 sent += 1
@@ -885,9 +885,9 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         pending.pop(user_id, None)
         send(
             vk, peer_id,
-            "📢 Рассылка завершена.\\n\\n"
-            f"✅ Успешно отправлено: {sent}\\n"
-            f"❌ Не доставлено: {failed}\\n"
+            "📢 Рассылка завершена.\n\n"
+            f"✅ Успешно отправлено: {sent}\n"
+            f"❌ Не доставлено: {failed}\n"
             f"👥 Всего получателей: {len(recipients)}",
             admin_panel_keyboard(role)
         )
@@ -1826,7 +1826,7 @@ def handle_message(vk, message):
         ask(
             vk, peer_id, user_id,
             {"task": "announcement", "step": "message"},
-            "📢 Напиши текст объявления. Оно будет отправлено всем пользователям бота — участникам и модераторам.\\n\\nДля отмены нажми «⬅️ Назад»."
+            "📢 Напиши текст объявления. Оно будет отправлено всем пользователям бота — участникам и модераторам.\n\nДля отмены нажми «⬅️ Назад»."
         )
         return
 
