@@ -414,6 +414,30 @@ def register_in_google_sheet(vk_id, data):
     return sheets_request(payload)
 
 
+def update_nickname_in_google_sheet(vk_id, nickname):
+    return sheets_request({
+        "action": "update_nickname",
+        "user_id": vk_id,
+        "nickname": nickname,
+    })
+
+
+def get_stats_from_google_sheet(vk_id):
+    return sheets_request({
+        "action": "get_user_stats",
+        "user_id": vk_id,
+    })
+
+
+def update_user_nickname(vk_id, nickname):
+    with database() as db:
+        cursor = db.execute(
+            "UPDATE users SET nickname = ? WHERE vk_id = ?",
+            (nickname, vk_id)
+        )
+        return cursor.rowcount > 0
+
+
 def log_to_google_sheet(target, event_name, admin_id):
     """Update warning/reprimand counters in the new roster sheet."""
     if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
@@ -838,6 +862,7 @@ def admin_panel_keyboard(role):
 
     kb.add_line()
     add_button(kb, "👥 Участники", "members")
+    add_button(kb, "✏️ Изменить никнейм", "rename_nickname")
 
     if role in ("owner", "senior", "junior"):
         kb.add_line()
@@ -968,6 +993,18 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         if not target:
             pending.pop(user_id, None)
             send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
+            return
+
+        if task == "rename_nickname":
+            state["target_id"] = target_id
+            state["step"] = "new_nickname"
+            pending[user_id] = state
+            send(
+                vk, peer_id,
+                f"Старый никнейм пользователя: {display_name(target)}\n\n"
+                "Отправь новый никнейм:",
+                back_keyboard()
+            )
             return
 
         if task in ("give_warning", "remove_warning", "give_reprimand", "remove_reprimand"):
@@ -1208,6 +1245,48 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         except Exception:
             logger.exception("Could not notify applicant about rejected inactive request %s", request_id)
         send(vk, peer_id, f"Отказ по заявке №{request_id} сохранён.", admin_panel_keyboard(role))
+        return
+
+    elif state.get("task") == "rename_nickname" and state.get("step") == "new_nickname":
+        new_nickname = value.strip()
+        if not new_nickname or len(new_nickname) > 40:
+            send(vk, peer_id, "Никнейм должен содержать от 1 до 40 символов. Попробуй ещё раз.", back_keyboard())
+            return
+
+        target_id = int(state["target_id"])
+        target = get_user(target_id)
+        if not target:
+            pending.pop(user_id, None)
+            send(vk, peer_id, "Пользователь не найден в базе бота.", main_menu(role))
+            return
+
+        synced, sync_error, _ = sheets_request({
+            "action": "update_nickname",
+            "user_id": target_id,
+            "nickname": new_nickname,
+        })
+        if not synced:
+            pending.pop(user_id, None)
+            send(
+                vk, peer_id,
+                "❌ Не удалось изменить никнейм в Google Таблице. "
+                "В базе бота изменения не сохранены.\n"
+                f"Причина: {sync_error}",
+                admin_panel_keyboard(role)
+            )
+            return
+
+        update_user_nickname(target_id, new_nickname)
+        pending.pop(user_id, None)
+        send(
+            vk, peer_id,
+            f"✅ Никнейм успешно изменён!\n\n"
+            f"👤 Был: {display_name(target)}\n"
+            f"✏️ Стал: {new_nickname}\n"
+            f"🆔 VK ID: {target_id}\n\n"
+            "Изменения сохранены в боте и Google Таблице.",
+            admin_panel_keyboard(role)
+        )
         return
 
     elif state["step"] == "nickname":
@@ -1689,33 +1768,37 @@ def handle_message(vk, message):
         return
 
     if action == "my_stats":
-        stats = get_user(user_id)
-        can_spin, seconds_left = can_spin_roulette(stats)
-        
-        roulette_status = "Доступна!" if can_spin else f"Через {format_time_left(seconds_left)}"
-        
-        immunities = json.loads(stats.get("immunities") or "{}")
-        immunity_text = ""
-        if immunities.get("immunity_warning", 0) > 0:
-            immunity_text += f"\n🛡 Иммунитетов от предупреждения: {immunities['immunity_warning']}"
-        if immunities.get("immunity_reprimand", 0) > 0:
-            immunity_text += f"\n🛡 Иммунитетов от выговора: {immunities['immunity_reprimand']}"
+        ok, error, result = get_stats_from_google_sheet(user_id)
+        if not ok:
+            send(
+                vk, peer_id,
+                "❌ Не удалось получить статистику из Google Таблицы.\n"
+                f"Причина: {error}",
+                main_menu(role)
+            )
+            return
 
-        appointed_date = format_date(stats.get("appointed_at"))
-        promotion_date = format_date(stats.get("last_promotion"))
+        stats = result.get("stats")
+        if not stats:
+            send(
+                vk, peer_id,
+                "В Google Таблице пока нет строки с твоими данными.",
+                main_menu(role)
+            )
+            return
 
         send(
-            vk,
-            peer_id,
-            f"📊 ТВОЯ СТАТИСТИКА\n\n"
-            f"👤 Ник: {display_name(user)}\n"
-            f"📈 Должность: {stats.get('mod_rank') or 'Нет'}\n"
-            f"📅 Повышен: {promotion_date}\n"
-            f"📅 Назначен на пост: {appointed_date}\n"
-            f"🔴 Выговоры: {stats['reprimands']}\n"
-            f"⚠️ Предупреждения: {stats['warnings']}\n"
-            f"🎰 Рулетка: {roulette_status}"
-            f"{immunity_text}",
+            vk, peer_id,
+            "📊 ТВОЯ СТАТИСТИКА ИЗ GOOGLE ТАБЛИЦЫ\n\n"
+            f"👤 Ник: {stats.get('nickname') or '—'}\n"
+            f"📈 Должность: {stats.get('rank') or '—'}\n"
+            f"📅 Дата назначения: {stats.get('appointed_date') or '—'}\n"
+            f"📅 Последнее повышение: {stats.get('promotion_date') or '—'}\n"
+            f"⏳ Дней на посту: {stats.get('days_on_post') or '0'}\n"
+            f"📊 Дней на должности: {stats.get('days_in_rank') or '0'}\n"
+            f"⚠️ Предупреждения: {stats.get('warnings') or '0/2'}\n"
+            f"🔴 Выговоры: {stats.get('reprimands') or '0/3'}\n"
+            f"😴 Неактивы: {stats.get('inactive') or 'Нет'}",
             main_menu(role)
         )
         return
@@ -1857,6 +1940,17 @@ def handle_message(vk, message):
             vk, peer_id, user_id,
             {"task": "grant_roulette", "step": "target_id"},
             "Отправь VK ID участника, которому нужно выдать рулетку:"
+        )
+        return
+
+    if action == "rename_nickname":
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав.", admin_panel_keyboard(role))
+            return
+        ask(
+            vk, peer_id, user_id,
+            {"task": "rename_nickname", "step": "target_id"},
+            "Отправь VK ID пользователя, которому нужно изменить никнейм:"
         )
         return
 
