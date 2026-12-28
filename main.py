@@ -438,6 +438,14 @@ def update_user_nickname(vk_id, nickname):
         return cursor.rowcount > 0
 
 
+def get_broadcast_user_ids():
+    with database() as db:
+        rows = db.execute(
+            "SELECT vk_id FROM users ORDER BY vk_id"
+        ).fetchall()
+        return [int(row["vk_id"]) for row in rows]
+
+
 def log_to_google_sheet(target, event_name, admin_id):
     """Update warning/reprimand counters in the new roster sheet."""
     if not GOOGLE_SHEETS_URL or not GOOGLE_SHEETS_TOKEN:
@@ -863,6 +871,8 @@ def admin_panel_keyboard(role):
     kb.add_line()
     add_button(kb, "👥 Участники", "members")
     add_button(kb, "✏️ Изменить никнейм", "rename_nickname")
+    kb.add_line()
+    add_button(kb, "📢 Объявление", "announcement")
 
     if role in ("owner", "senior", "junior"):
         kb.add_line()
@@ -985,6 +995,44 @@ pending = {}
 
 
 def finish_pending(vk, peer_id, user_id, role, state, value):
+    if state.get("task") == "announcement" and state.get("step") == "message":
+        announcement = value.strip()
+        if not announcement:
+            send(vk, peer_id, "Текст объявления не может быть пустым. Отправь текст ещё раз.", back_keyboard())
+            return
+        if len(announcement) > 4000:
+            send(vk, peer_id, "Объявление слишком длинное. Максимум — 4000 символов. Сократи и отправь ещё раз.", back_keyboard())
+            return
+
+        recipients = get_broadcast_user_ids()
+        sent = 0
+        failed = 0
+        for recipient_id in recipients:
+            if recipient_id == user_id:
+                # Автор объявления тоже может получить его, как и остальные пользователи.
+                pass
+            try:
+                vk.messages.send(
+                    user_id=recipient_id,
+                    message="📢 ОБЪЯВЛЕНИЕ\\n\\n" + announcement,
+                    random_id=0
+                )
+                sent += 1
+            except Exception:
+                failed += 1
+                logger.exception("Announcement delivery failed for VK user %s", recipient_id)
+
+        pending.pop(user_id, None)
+        send(
+            vk, peer_id,
+            "📢 Рассылка завершена.\\n\\n"
+            f"✅ Успешно отправлено: {sent}\\n"
+            f"❌ Не доставлено: {failed}\\n"
+            f"👥 Всего получателей: {len(recipients)}",
+            admin_panel_keyboard(role)
+        )
+        return
+
     if state["step"] == "target_id":
         target_id = parse_vk_id(value)
         if target_id is None:
@@ -1965,6 +2013,17 @@ def handle_message(vk, message):
             vk, peer_id, user_id,
             {"task": "grant_roulette", "step": "target_id"},
             "Отправь VK ID или ссылку на профиль участника, которому нужно выдать рулетку:"
+        )
+        return
+
+    if action == "announcement":
+        if role not in ("owner", "senior", "junior"):
+            send(vk, peer_id, "Недостаточно прав.", admin_panel_keyboard(role))
+            return
+        ask(
+            vk, peer_id, user_id,
+            {"task": "announcement", "step": "message"},
+            "📢 Напиши текст объявления. Оно будет отправлено всем пользователям бота — участникам и модераторам.\\n\\nДля отмены нажми «⬅️ Назад»."
         )
         return
 
