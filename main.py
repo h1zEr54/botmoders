@@ -219,9 +219,6 @@ def add_user(vk_id, role, nickname, added_by):
             VALUES (?, ?, ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)
         """, (vk_id, role, nickname.strip(), added_by))
 
-    # Every newly added or re-added user must complete the questionnaire again.
-    pending.pop(vk_id, None)
-    save_onboarding(vk_id, {}, False)
     return True
 
 
@@ -231,12 +228,7 @@ def remove_user(vk_id):
     with database() as db:
         cursor = db.execute("DELETE FROM users WHERE vk_id = ?", (vk_id,))
         if cursor.rowcount:
-            db.execute("DELETE FROM onboarding WHERE vk_id = ?", (vk_id,))
-            db.execute("""
-                UPDATE onboarding_requests
-                SET status='cancelled', reviewed_at=CURRENT_TIMESTAMP
-                WHERE applicant_id=? AND status IN ('pending', 'reviewing')
-            """, (vk_id,))
+            pending.pop(vk_id, None)
         return cursor.rowcount > 0
 
 
@@ -788,12 +780,6 @@ def onboarding_back_keyboard():
     return kb.get_keyboard()
 
 
-def start_keyboard():
-    """Only available action for users who are not currently registered."""
-    kb = VkKeyboard(one_time=False)
-    add_button(kb, "▶️ Начать", "start")
-    return kb.get_keyboard()
-
 
 def rank_selection_keyboard():
     kb = VkKeyboard(one_time=False)
@@ -1047,6 +1033,10 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
             removed = remove_user(target_id)
             if removed:
+                try:
+                    vk.method("messages.deny", {"user_id": target_id})
+                except Exception:
+                    logger.exception("VK could not deny messages for removed user %s", target_id)
                 delete_from_google_sheet(target_id)
             pending.pop(user_id, None)
             send(vk, peer_id, f"Пользователь {display_name(target)} удалён из бота.", main_menu(role))
@@ -1242,6 +1232,10 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
         try:
             add_user(target_id, new_role, nickname, user_id)
+            try:
+                vk.method("messages.allow", {"user_id": target_id})
+            except Exception:
+                logger.exception("VK could not allow messages for re-added user %s", target_id)
         except sqlite3.IntegrityError:
             pending.pop(user_id, None)
             send(vk, peer_id, "Не удалось добавить пользователя. Возможно, он уже зарегистрирован.", main_menu(role))
@@ -1257,12 +1251,6 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             f"Роль: {ROLE_NAMES[new_role]}",
             main_menu(role)
         )
-        try:
-            send(vk, target_id,
-                 "Тебя добавили в состав бота. Для получения доступа заполни обязательную анкету — нажми «▶️ Начать».",
-                 start_keyboard())
-        except Exception:
-            logger.exception("Could not notify newly added user VK ID %s", target_id)
 
     elif state.get("task") == "onboarding":
         fields = [
@@ -1432,31 +1420,31 @@ def handle_message(vk, message):
     user = get_user(user_id)
 
     if not user:
-        # A removed user can only see the Start button; no previous menu/actions
-        # or stale pending task may be used after removal.
         pending.pop(user_id, None)
-        send(vk, peer_id,
-             "⛔ Доступ к боту закрыт. Если тебя снова добавили в состав, нажми «Начать».",
-             start_keyboard())
         return
 
     role = user["role"]
 
-    # All registered roles must complete the same onboarding questionnaire.
+    # Regular members are not moderators and must never be sent through
+    # the moderator onboarding form. Clear any stale onboarding state too.
+    if role == "member":
+        current_state = pending.get(user_id)
+        if current_state and current_state.get("task") == "onboarding":
+            pending.pop(user_id, None)
+        onboarding_record = get_onboarding(user_id)
+        if not onboarding_record or not onboarding_record["completed"]:
+            save_onboarding(user_id, {}, True)
+
+    # First-time roster registration is only for the moderator team.
     onboarding = get_onboarding(user_id)
-    if not onboarding or not onboarding["completed"]:
+    if role in ("owner", "senior", "junior") and (not onboarding or not onboarding["completed"]):
         if user_id not in pending:
-            if action != "start" and text.lower() not in ("/start", "старт", "начать"):
-                send(vk, peer_id,
-                     "Для начала работы нажми кнопку «▶️ Начать».",
-                     start_keyboard())
-                return
             if onboarding and onboarding["state"]:
                 saved_state = onboarding["state"]
                 if saved_state.get("submitted_request_id"):
                     send(vk, peer_id,
                          f"⏳ Твоя анкета №{saved_state['submitted_request_id']} уже отправлена модерации. Дождись решения.",
-                         start_keyboard())
+                         main_menu(role))
                     return
                 state = saved_state
                 pending[user_id] = state
@@ -1473,13 +1461,18 @@ def handle_message(vk, message):
                 }
                 send(vk, peer_id, "Продолжим заполнение анкеты.\n" + prompt_by_step.get(state.get("step"), "Введи никнейм:"), onboarding_back_keyboard())
                 return
-            state = {"task": "onboarding", "vk_id": user_id, "step": "nickname"}
-            save_onboarding(user_id, state, False)
-            pending[user_id] = state
-            send(vk, peer_id,
-                 "Привет! Перед началом работы заполни обязательную анкету.\n\nВведи никнейм:",
-                 onboarding_back_keyboard())
-            return
+            exists, error = sheets_user_exists(user_id)
+            if exists is None:
+                send(vk, peer_id, "Не удалось проверить Google Таблицу. Анкета пока не начата — попробуй позже.\nПричина: " + str(error))
+                return
+            if exists:
+                save_onboarding(user_id, {}, True)
+            else:
+                state = {"task": "onboarding", "vk_id": user_id, "step": "nickname"}
+                save_onboarding(user_id, state, False)
+                pending[user_id] = state
+                send(vk, peer_id, "Привет! Перед началом работы заполни короткую анкету модератора.\n\nВведи никнейм:", onboarding_back_keyboard())
+                return
 
     if action == "onboarding_back" and user_id in pending:
         state = pending[user_id]
@@ -1534,7 +1527,7 @@ def handle_message(vk, message):
         finish_pending(vk, peer_id, user_id, role, pending[user_id], text)
         return
 
-    if action in ("menu", "cancel") or text.lower() in ("/start", "старт", "меню", "начать"):
+    if action in ("menu", "cancel") or text.lower() in ("/start", "старт", "меню"):
         pending.pop(user_id, None)
         nickname = display_name(user)
         send(
