@@ -1150,7 +1150,8 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         try:
             send(vk, int(request["applicant_id"]),
                  f"❌ Анкета №{request_id} отклонена.\nПричина: {reason}\n"
-                 "Свяжись с администрацией, чтобы исправить данные и отправить анкету повторно.")
+                 "Свяжись с администрацией, чтобы исправить данные и отправить анкету повторно.",
+                 start_keyboard())
         except Exception:
             logger.exception("Could not notify applicant about rejected onboarding %s", request_id)
         send(vk, peer_id, f"Отказ по анкете №{request_id} сохранён.", admin_panel_keyboard(role))
@@ -1313,7 +1314,7 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
             send(vk, peer_id,
                  f"✅ Анкета №{request_id} отправлена модерации.\n"
                  "После проверки ты получишь уведомление о решении.",
-                 main_menu(role))
+                 start_keyboard())
             return
 
         next_steps = {
@@ -1454,7 +1455,7 @@ def handle_message(vk, message):
                 if saved_state.get("submitted_request_id"):
                     send(vk, peer_id,
                          f"⏳ Твоя анкета №{saved_state['submitted_request_id']} уже отправлена модерации. Дождись решения.",
-                         main_menu(role))
+                         start_keyboard())
                     return
                 state = saved_state
                 pending[user_id] = state
