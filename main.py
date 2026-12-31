@@ -220,6 +220,7 @@ def add_user(vk_id, role, nickname, added_by):
         """, (vk_id, role, nickname.strip(), added_by))
 
     # Every newly added or re-added user must complete the questionnaire again.
+    pending.pop(vk_id, None)
     save_onboarding(vk_id, {}, False)
     return True
 
