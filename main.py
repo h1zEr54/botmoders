@@ -22,6 +22,7 @@ from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 TOKEN = os.getenv("VK_GROUP_TOKEN")
 GROUP_ID = os.getenv("VK_GROUP_ID")
 OWNER_ID = os.getenv("OWNER_ID")
+VK_ADMIN_TOKEN = os.getenv("VK_ADMIN_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "data.sqlite3")
 GOOGLE_SHEETS_URL = os.getenv("GOOGLE_SHEETS_URL")
 GOOGLE_SHEETS_TOKEN = os.getenv("GOOGLE_SHEETS_TOKEN")
@@ -42,6 +43,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 logger = logging.getLogger("vk_admin_bot")
+VK_ADMIN_API = None
 
 
 # ============================================================
@@ -1040,13 +1042,30 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
             removed = remove_user(target_id)
             if removed:
-                try:
-                    vk.method("messages.deny", {"user_id": target_id})
-                except Exception:
-                    logger.exception("VK could not deny messages for removed user %s", target_id)
+                blocked = False
+                if VK_ADMIN_API is not None:
+                    try:
+                        VK_ADMIN_API.method("groups.ban", {
+                            "group_id": GROUP_ID,
+                            "owner_id": target_id,
+                            "reason": 0,
+                            "comment": "Удалён из состава бота"
+                        })
+                        blocked = True
+                    except Exception:
+                        logger.exception("VK could not add user %s to community blacklist", target_id)
                 delete_from_google_sheet(target_id)
             pending.pop(user_id, None)
-            send(vk, peer_id, f"Пользователь {display_name(target)} удалён из бота.", main_menu(role))
+            if removed and blocked:
+                result_text = f"Пользователь {display_name(target)} удалён из бота и заблокирован в сообществе."
+            elif removed:
+                result_text = (
+                    f"Пользователь {display_name(target)} удалён из бота, но VK не заблокировал ему сообщения. "
+                    "Добавь VK_ADMIN_TOKEN (токен администратора с правом управления сообществом) в настройки хостинга."
+                )
+            else:
+                result_text = "Не удалось удалить пользователя."
+            send(vk, peer_id, result_text, main_menu(role))
             return
 
     elif state.get("task") == "inactive_request":
@@ -1239,10 +1258,14 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
         try:
             add_user(target_id, new_role, nickname, user_id)
-            try:
-                vk.method("messages.allow", {"user_id": target_id})
-            except Exception:
-                logger.exception("VK could not allow messages for re-added user %s", target_id)
+            if VK_ADMIN_API is not None:
+                try:
+                    VK_ADMIN_API.method("groups.unban", {
+                        "group_id": GROUP_ID,
+                        "owner_id": target_id
+                    })
+                except Exception:
+                    logger.exception("VK could not remove user %s from community blacklist", target_id)
         except sqlite3.IntegrityError:
             pending.pop(user_id, None)
             send(vk, peer_id, "Не удалось добавить пользователя. Возможно, он уже зарегистрирован.", main_menu(role))
@@ -1927,11 +1950,18 @@ def main():
     session = vk_api.VkApi(token=TOKEN)
     vk = session.get_api()
 
-    # Ensure the configured bot owner can always open the community dialog.
-    try:
-        vk.method("messages.allow", {"user_id": OWNER_ID})
-    except Exception:
-        logger.exception("Could not restore messages access for bot owner %s", OWNER_ID)
+    global VK_ADMIN_API
+    if VK_ADMIN_TOKEN:
+        try:
+            admin_session = vk_api.VkApi(token=VK_ADMIN_TOKEN)
+            VK_ADMIN_API = admin_session.get_api()
+            logger.info("VK administrator API enabled for community blacklist.")
+        except Exception:
+            VK_ADMIN_API = None
+            logger.exception("Could not initialize VK administrator API.")
+    else:
+        VK_ADMIN_API = None
+        logger.warning("VK_ADMIN_TOKEN is not configured; removed users will be ignored by the bot but not VK-blocked.")
 
     longpoll = VkBotLongPoll(session, GROUP_ID)
 
