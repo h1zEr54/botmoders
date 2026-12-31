@@ -1031,6 +1031,13 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 send(vk, peer_id, "Старший администратор не может удалить другого старшего.", main_menu(role))
                 return
 
+            if target_id == user_id or target_id == OWNER_ID:
+                pending.pop(user_id, None)
+                send(vk, peer_id,
+                     "❌ Нельзя удалить свой аккаунт или владельца бота.",
+                     main_menu(role))
+                return
+
             removed = remove_user(target_id)
             if removed:
                 try:
@@ -1919,6 +1926,13 @@ def main():
 
     session = vk_api.VkApi(token=TOKEN)
     vk = session.get_api()
+
+    # Ensure the configured bot owner can always open the community dialog.
+    try:
+        vk.method("messages.allow", {"user_id": OWNER_ID})
+    except Exception:
+        logger.exception("Could not restore messages access for bot owner %s", OWNER_ID)
+
     longpoll = VkBotLongPoll(session, GROUP_ID)
 
     if GOOGLE_SHEETS_URL and GOOGLE_SHEETS_TOKEN:
