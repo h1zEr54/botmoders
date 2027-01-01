@@ -776,11 +776,20 @@ def back_keyboard():
 
 
 def onboarding_back_keyboard():
-    """Back button for a regular user's onboarding form."""
+    """Back button for the onboarding form."""
     kb = VkKeyboard(one_time=False)
     add_button(kb, "⬅️ Назад", "onboarding_back")
     return kb.get_keyboard()
 
+
+def start_keyboard():
+    kb = VkKeyboard(one_time=False)
+    add_button(kb, "▶️ Начать", "start")
+    return kb.get_keyboard()
+
+
+def clear_keyboard():
+    return json.dumps({"buttons": [], "one_time": True}, ensure_ascii=False)
 
 
 def rank_selection_keyboard():
@@ -922,10 +931,40 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
                 send(vk, peer_id, "Этот пользователь уже зарегистрирован.", main_menu(role))
                 return
 
-            state["target_id"] = target_id
-            state["step"] = "nickname"
-            pending[user_id] = state
-            send(vk, peer_id, "Теперь отправь никнейм участника (как его показывать в боте):", back_keyboard())
+            new_role = {
+                "add_member": "member",
+                "add_junior": "junior",
+                "add_senior": "senior",
+            }[task]
+            try:
+                add_user(target_id, new_role, f"VK ID {target_id}", user_id)
+                save_onboarding(target_id, {}, False)
+                if VK_ADMIN_API is not None:
+                    try:
+                        VK_ADMIN_API.method("groups.unban", {
+                            "group_id": GROUP_ID,
+                            "owner_id": target_id
+                        })
+                    except Exception:
+                        logger.exception("Could not remove user %s from community blacklist", target_id)
+            except sqlite3.IntegrityError:
+                pending.pop(user_id, None)
+                send(vk, peer_id, "Не удалось добавить пользователя. Возможно, он уже зарегистрирован.", main_menu(role))
+                return
+
+            pending.pop(user_id, None)
+            send(vk, peer_id,
+                 f"✅ Пользователь добавлен в состав.\n\n"
+                 f"🆔 VK ID: {target_id}\n"
+                 f"Роль: {ROLE_NAMES[new_role]}\n\n"
+                 "Никнейм и остальные данные он заполнит сам в анкете.",
+                 main_menu(role))
+            try:
+                send(vk, target_id,
+                     "Тебя добавили в состав бота. Чтобы заполнить анкету, нажми «▶️ Начать».",
+                     start_keyboard())
+            except Exception:
+                logger.exception("Could not notify newly added user VK ID %s", target_id)
             return
 
         target = get_user(target_id)
@@ -1042,6 +1081,12 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
 
             removed = remove_user(target_id)
             if removed:
+                try:
+                    send(vk, target_id,
+                         "⛔ Твой доступ к боту отозван.",
+                         clear_keyboard())
+                except Exception:
+                    logger.exception("Could not clear keyboard for removed user %s", target_id)
                 blocked = False
                 if VK_ADMIN_API is not None:
                     try:
@@ -1451,23 +1496,21 @@ def handle_message(vk, message):
 
     if not user:
         pending.pop(user_id, None)
+        try:
+            send(vk, peer_id,
+                 "⛔ Доступ к боту закрыт. Обратись к администрации, если тебя добавили по ошибке.",
+                 clear_keyboard())
+        except Exception:
+            logger.exception("Could not clear keyboard for removed user %s", user_id)
         return
 
     role = user["role"]
 
     # Regular members are not moderators and must never be sent through
     # the moderator onboarding form. Clear any stale onboarding state too.
-    if role == "member":
-        current_state = pending.get(user_id)
-        if current_state and current_state.get("task") == "onboarding":
-            pending.pop(user_id, None)
-        onboarding_record = get_onboarding(user_id)
-        if not onboarding_record or not onboarding_record["completed"]:
-            save_onboarding(user_id, {}, True)
-
-    # First-time roster registration is only for the moderator team.
+    # Every newly added role completes the same questionnaire before using the bot.
     onboarding = get_onboarding(user_id)
-    if role in ("owner", "senior", "junior") and (not onboarding or not onboarding["completed"]):
+    if not onboarding or not onboarding["completed"]:
         if user_id not in pending:
             if onboarding and onboarding["state"]:
                 saved_state = onboarding["state"]
@@ -1557,7 +1600,7 @@ def handle_message(vk, message):
         finish_pending(vk, peer_id, user_id, role, pending[user_id], text)
         return
 
-    if action in ("menu", "cancel") or text.lower() in ("/start", "старт", "меню"):
+    if action in ("menu", "cancel") or text.lower() in ("/start", "старт", "меню", "начать"):
         pending.pop(user_id, None)
         nickname = display_name(user)
         send(
