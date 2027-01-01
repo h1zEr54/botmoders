@@ -1287,46 +1287,6 @@ def finish_pending(vk, peer_id, user_id, role, state, value):
         )
         return
 
-    elif state["step"] == "nickname":
-        nickname = value.strip()
-        if not nickname or len(nickname) > 40:
-            send(vk, peer_id, "Никнейм должен содержать от 1 до 40 символов. Попробуй ещё раз.", back_keyboard())
-            return
-
-        task = state["task"]
-        target_id = state["target_id"]
-        new_role = {
-            "add_member": "member",
-            "add_junior": "junior",
-            "add_senior": "senior",
-        }[task]
-
-        try:
-            add_user(target_id, new_role, nickname, user_id)
-            if VK_ADMIN_API is not None:
-                try:
-                    VK_ADMIN_API.method("groups.unban", {
-                        "group_id": GROUP_ID,
-                        "owner_id": target_id
-                    })
-                except Exception:
-                    logger.exception("VK could not remove user %s from community blacklist", target_id)
-        except sqlite3.IntegrityError:
-            pending.pop(user_id, None)
-            send(vk, peer_id, "Не удалось добавить пользователя. Возможно, он уже зарегистрирован.", main_menu(role))
-            return
-
-        pending.pop(user_id, None)
-        send(
-            vk,
-            peer_id,
-            f"✅ Пользователь добавлен!\n\n"
-            f"👤 Никнейм: {nickname}\n"
-            f"🆔 VK ID: {target_id}\n"
-            f"Роль: {ROLE_NAMES[new_role]}",
-            main_menu(role)
-        )
-
     elif state.get("task") == "onboarding":
         fields = [
             ("nickname", "nickname"),
@@ -1506,9 +1466,8 @@ def handle_message(vk, message):
 
     role = user["role"]
 
-    # Regular members are not moderators and must never be sent through
-    # the moderator onboarding form. Clear any stale onboarding state too.
     # Every newly added role completes the same questionnaire before using the bot.
+    # This gate also runs again after a removed user is added back.
     onboarding = get_onboarding(user_id)
     if not onboarding or not onboarding["completed"]:
         if user_id not in pending:
